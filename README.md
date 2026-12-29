@@ -79,6 +79,18 @@ long (`agentmode bench`, four processes).
 This is one Mac and one run with a changing workload, not a lab result. Your numbers will differ.
 Pull requests with your own measurements are welcome.
 
+## Which agents
+
+| Agent | |
+|---|---|
+| Claude Code | in daily use |
+| Codex | detection checked with a real Codex process |
+| Grok Build, Gemini CLI, opencode, Cursor CLI, Copilot CLI, Amp, Droid, Goose, aider, Qwen, Kimi, Kiro, Crush, OpenClaw | recognised by name, not tested yet |
+
+Something missing? Add its command name to `agents` in the settings, or open a pull request.
+Terminals and editors are never frozen, so an agent the tool does not know keeps running too. Its
+tests and builds may still move to the efficiency cores.
+
 ## What it does
 
 | What | How |
@@ -114,6 +126,7 @@ Change them in the menu or in `~/.config/agentmode.json`:
   "display_off_after": 300,
   "freeze_apps": true,
   "stop_idle_colima": false,
+  "agents": ["my-agent"],
   "never_touch": ["Notion"],
   "quit_apps": ["Creative Cloud"]
 }

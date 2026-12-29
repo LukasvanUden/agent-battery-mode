@@ -38,13 +38,17 @@ DEFAULTS = {
     "display_off_after": 300,   # seconds without input, 0 = never
     "freeze_apps": True,
     "stop_idle_colima": False,
+    "agents": [],               # more agents by command name, e.g. ["my-agent"]
     "never_touch": [],          # e.g. ["Notion"]
     "quit_apps": [],            # quit when switching on, e.g. ["Creative Cloud"]
 }
 
 # Programs that are agents themselves. They and their MCP servers are left alone.
-AGENTS = {"claude", "codex", "opencode", "aider", "gemini", "cursor-agent",
-          "openclaw", "openclaw-gateway"}
+AGENTS = {"claude", "codex", "codex-cli", "grok", "gemini", "opencode", "aider",
+          "cursor-agent", "copilot", "amp", "droid", "goose", "qwen", "kimi", "crush",
+          "kiro-cli", "openclaw", "openclaw-gateway"}
+# Many agents are scripts, so the process is called like the program that runs them.
+RUNTIMES = {"node", "bun", "deno", "python", "python3"}
 # Heavy work, even when it got detached from its agent.
 WORK = {"node", "next-server", "chrome-headless-shell", "ffmpeg", "ffmpeg-mac",
         "esbuild", "tsc", "vitest", "webpack", "cargo", "rustc", "go", "swiftc",
@@ -87,6 +91,7 @@ def load_config():
         pass
     except ValueError as error:
         sys.exit("Cannot read %s: %s" % (CONFIG, error))
+    AGENTS.update(config["agents"])
     return config
 
 
@@ -103,6 +108,17 @@ def short_name(path):
     return path.split(" ", 1)[0].rstrip(":")
 
 
+def program(path, args):
+    """The name of a process. For an agent that is a script: the name of the script."""
+    name = short_name(path)
+    if name.lower() in RUNTIMES:
+        script = next((a for a in args.split()[1:] if not a.startswith("-")), "")
+        script = re.sub(r"\.(js|mjs|cjs|ts|py)$", "", short_name(script))
+        if script in AGENTS:
+            return script
+    return name
+
+
 def processes():
     """The user's own processes as {pid: {ppid, pri, start, path, name, args}}."""
     found, args = {}, {}
@@ -113,9 +129,10 @@ def processes():
     for line in run("ps", "-Axo", "pid=,ppid=,uid=,pri=,lstart=,comm=").splitlines():
         t = line.split(None, 9)
         if len(t) == 10 and int(t[2]) == os.getuid():
+            command = args.get(int(t[0]), "")
             found[int(t[0])] = {"ppid": int(t[1]), "pri": int(t[3]),
                                 "start": " ".join(t[4:9]), "path": t[9],
-                                "name": short_name(t[9]), "args": args.get(int(t[0]), "")}
+                                "name": program(t[9], command), "args": command}
     return found
 
 
@@ -875,6 +892,7 @@ COMMANDS = {"on": cmd_on, "off": cmd_off, "status": cmd_status, "preview": cmd_p
 
 
 def main():
+    load_config()       # adds the agents from the settings
     command, args = (sys.argv[1] if len(sys.argv) > 1 else "menu"), sys.argv[2:]
     if sys.platform != "darwin":
         sys.exit("Agent Battery Mode only works on macOS.")

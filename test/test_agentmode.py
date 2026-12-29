@@ -82,6 +82,13 @@ def test_rules():
           and am.is_mcp('/bin/sh -c exec 3<&0; "$@" & watcher sh npx x')
           and not am.is_mcp("/bin/zsh -c source /x/shell-snapshots/a.sh && grep mcp .")
           and not am.is_mcp("node scripts/run.mjs start"))
+    am.AGENTS = {"codex", "gemini", "grok"}
+    check("recognises agents that are scripts",
+          am.program("node", "node /x/bin/codex.js --yolo") == "codex"
+          and am.program("node", "node --max-old-space-size=8192 /opt/homebrew/bin/gemini") == "gemini"
+          and am.program("/Users/x/.grok/bin/grok", "grok") == "grok"
+          and am.program("node", "node server.js") == "node")
+    am.AGENTS = {"testagent"}
     calls = []
     real, am.subprocess.call = am.subprocess.call, lambda c: calls.append(c) or 0
     am.set_lid(True)
