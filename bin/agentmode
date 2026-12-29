@@ -687,18 +687,73 @@ def names(pids, procs):
                      for n, c in sorted(count.items())) or "nothing"
 
 
+def group(p):
+    """The app a process belongs to, so that its helpers count as one."""
+    if "/Adobe" in p["path"]:
+        return "Adobe"
+    if p["name"] == "com.apple.Virtualization.VirtualMachine":
+        return "virtual machine"
+    app = re.search(r"/([^/]+)\.app/", p["path"])
+    return app.group(1) if app else p["name"]
+
+
+def groups(pids, procs):
+    """["Adobe x12", "Mail", ...], the largest first."""
+    count, pids = {}, set(pids)
+    for pid in pids & set(procs):
+        name, parent = group(procs[pid]), procs[pid]["ppid"]
+        while parent in procs:          # what an app started counts as that app
+            if parent in pids and ".app/" in procs[parent]["path"]:
+                name = group(procs[parent])
+            parent = procs[parent]["ppid"]
+        count[name] = count.get(name, 0) + 1
+    return ["%s%s" % (n, " ×%d" % c if c > 1 else "")
+            for n, c in sorted(count.items(), key=lambda x: (-x[1], x[0].lower()))]
+
+
+def box(sections, width=64):
+    """Sections are (title, lines), drawn as one box with a divider per section."""
+    lines = []
+    for i, (title, content) in enumerate(sections):
+        left, right = "├┤" if i else "╭╮"
+        lines.append(left + ("─ %s " % title).ljust(width - 2, "─") + right)
+        lines += ["│" + ("  " + text)[:width - 2].ljust(width - 2) + "│" for text in content]
+    return lines + ["╰" + "─" * (width - 2) + "╯"]
+
+
+def in_columns(items, columns=3, width=19):
+    cells = [i if len(i) <= width else i[:width - 1] + "…" for i in items] or ["nothing"]
+    return ["  ".join(c.ljust(width) for c in cells[i:i + columns])
+            for i in range(0, len(cells), columns)]
+
+
 def cmd_status():
-    state = read_json("state.json")
+    state, mode, procs = read_json("state.json"), current_mode(), processes()
     used, charger, percent = power()
-    print("Agent Battery Mode:  %s" % MODE_TEXT[current_mode()])
-    print("Keep awake:          %s" % AWAKE_TEXT[awake_mode()])
-    print("Run with lid closed: %s" % ("on" if lid_mode() else "off"))
-    print("Power:               %.1f W used, %.1f W from the charger, battery %s%%"
-          % (used, charger, percent))
+    agents, busy = count_agents(procs)
+
+    def row(label, on, text):
+        return "%-14s %s %s" % (label, "●" if on else "○", text)
+
+    full = round(20 * (percent or 0) / 100)
+    lines = [row("Mode", mode != "off", MODE_TEXT[mode]),
+             row("Keep awake", awake_mode() != "off", AWAKE_TEXT[awake_mode()]),
+             row("Lid closed", lid_mode(), "keeps running" if lid_mode() else "sleeps"),
+             "",
+             "%-14s %d open, %d running commands" % ("Agents", agents, busy),
+             "%-14s %.1f W used, %.1f W from the charger" % ("Power", used, charger)]
+    if percent is not None:
+        lines.append("%-14s %s %d%%" % ("Battery", "█" * full + "░" * (20 - full), percent))
+    sections = [("Agent Battery Mode", lines)]
     if state:
-        procs = processes()
-        print("Efficiency cores:    " + names([int(p) for p in state["slowed"]], procs))
-        print("Frozen:              " + names([int(p) for p in state["frozen"]], procs))
+        slowed = [int(p) for p in state["slowed"] if int(p) in procs]
+        frozen = [int(p) for p in state["frozen"] if int(p) in procs]
+        sections.append(("Efficiency cores: %d processes" % len(slowed),
+                         in_columns(groups(slowed, procs))))
+        if mode != "light":
+            sections.append(("Frozen: %d processes" % len(frozen),
+                             in_columns(groups(frozen, procs))))
+    print("\n".join(box(sections)))
 
 
 def cmd_preview(mode="full"):
@@ -830,6 +885,7 @@ def step(options, value, direction):
 def menu_rows(config, view):
     return [
         ("Agent Battery Mode", MODE_TEXT[view["mode"]], MODE_HINT[view["mode"]]),
+        ("Turn off", "", "already off" if view["mode"] == "off" else "restores everything"),
         ("Keep Mac awake", AWAKE_TEXT[view["awake"]], "caffeinate"),
         ("Run with lid closed", "on" if view["lid"] else "off", "asks for your password"),
         ("Dim display to", "leave alone" if config["brightness"] is None
@@ -857,14 +913,15 @@ def draw(config, view, selected, message, frame=0):
     lines += ["", "  %sAgent Battery Mode%s   %.1f W used, %.1f W from the charger"
               % (bold, off, view["used"], view["charger"]), ""]
     for i, (label, value, hint) in enumerate(menu_rows(config, view)):
-        if i == 3:
+        if i == 4:
             lines += ["", "  %sIn full mode%s" % (dim_, off)]
         lines.append("  %s %-24s %-16s %s%s%s" % (
             bold + ">" if i == selected else " ", label, value, off + dim_, hint, off))
     if view["lid"]:
         lines += ["", "  Lid closed: your Mac will not sleep in your bag either. Mind heat and battery."]
     lines += ["", "  " + message, "",
-              "  %sup/down: move   enter, left/right: change   q: quit%s" % (dim_, off)]
+              "  %sup/down: move   enter, left/right: change   q: quit%s%s"
+              % (dim_, "" if view["mode"] == "off" else " (the mode stays on)", off)]
     sys.stdout.write("\033[H" + "".join(l + "\033[K\r\n" for l in lines) + "\033[J")
     sys.stdout.flush()
 
@@ -891,19 +948,21 @@ def change(row, direction, config, view, normal_terminal):
         mode = step(list(MODE_TEXT), view["mode"], direction)
         return quietly(["off"] if mode == "off" else ["on", mode])
     if row == 1:
+        return quietly(["off"])
+    if row == 2:
         set_awake(step(list(AWAKE_TEXT), view["awake"], direction))
         return ""
-    if row == 2:
+    if row == 3:
         normal_terminal()       # sudo needs a normal terminal for the password
         print("\n  macOS asks for your password to change this:\n")
         return "" if set_lid(not view["lid"]) else "Not changed."
-    if row == 3:
+    if row == 4:
         config["brightness"] = step(BRIGHTNESS, config["brightness"], direction)
-    elif row == 4:
-        config["display_off_after"] = step(DISPLAY_OFF, config["display_off_after"], direction)
     elif row == 5:
-        config["freeze_apps"] = not config["freeze_apps"]
+        config["display_off_after"] = step(DISPLAY_OFF, config["display_off_after"], direction)
     elif row == 6:
+        config["freeze_apps"] = not config["freeze_apps"]
+    elif row == 7:
         config["stop_idle_colima"] = not config["stop_idle_colima"]
     save_config(config)
     return "Saved."
@@ -937,7 +996,7 @@ def cmd_menu():
                 selected = (selected + (1 if key == "down" else -1)) % len(menu_rows(config, view))
                 message = ""
             elif key in ("next", "back"):
-                if selected == 0:
+                if selected in (0, 1):
                     draw(config, view, selected, "One moment...")
                 message = change(selected, 1 if key == "next" else -1, config, view, normal_terminal)
                 menu_terminal()

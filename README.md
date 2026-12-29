@@ -12,6 +12,7 @@
                     7 agents open, 3 running commands
 
   > Agent Battery Mode       on, full         slow down and freeze the rest
+    Turn off                                  restores everything
     Keep Mac awake           off              caffeinate
     Run with lid closed      off              asks for your password
 
@@ -68,6 +69,24 @@ agentmode off              # restores everything
 agentmode status           # power draw, what is slowed down or frozen
 agentmode preview [light]  # what "on" would do, without changing anything
 agentmode bench            # measure the efficiency cores on your own Mac
+```
+
+The mode keeps running when you quit the menu or close the terminal, until you turn it off or
+restart. `agentmode status` shows whether it is on:
+
+```
+╭─ Agent Battery Mode ─────────────────────────────────────────╮
+│  Mode           ● on, light                                  │
+│  Keep awake     ● on                                         │
+│  Lid closed     ● keeps running                              │
+│                                                              │
+│  Agents         8 open, 5 running commands                   │
+│  Power          17.6 W used, 17.6 W from the charger         │
+│  Battery        ████████████████████ 100%                    │
+├─ Efficiency cores: 35 processes ─────────────────────────────┤
+│  Adobe ×13            Dropbox ×9           Spotify ×6        │
+│  Google Drive ×5      FigmaAgent           Mail              │
+╰──────────────────────────────────────────────────────────────╯
 ```
 
 Two more switches, in the menu or as commands:

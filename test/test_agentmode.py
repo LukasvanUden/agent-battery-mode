@@ -134,7 +134,9 @@ def test_plan():
     real, am.quietly = am.quietly, lambda command: calls.append(command)
     for mode, direction in (("off", 1), ("full", 1), ("light", 1), ("off", -1)):
         am.change(0, direction, config, {"mode": mode}, None)
+    am.change(1, 1, config, {"mode": "full"}, None)
     am.quietly = real
+    check("menu has a row to turn off", calls.pop() == ["off"])
     check("menu goes from off to full to light and back",
           calls == [["on", "full"], ["on", "light"], ["off"], ["on", "light"]])
 
@@ -146,6 +148,15 @@ def test_art():
     check("art keeps its shape", len(sizes) == 1)
     narrow = {len(line) for line in am.art(50, True, 12, 3, 0, 50)}
     check("art fits a small window", max(narrow) <= 50)
+    procs = {i: {"ppid": 2 if path == "helper of Mail" else -1, "path": path, "name": path.rsplit("/", 1)[-1]} for i, path in enumerate((
+        "/Applications/Utilities/Adobe Creative Cloud/Core Sync.app/Contents/Core Sync",
+        "/Library/Application Support/Adobe/helper", "/System/Applications/Mail.app/Contents/Mail",
+        "node", "helper of Mail", "/x/An App With A Very Long Name.app/Contents/x"))}
+    items = am.groups(procs, procs)
+    check("status counts helpers with their app", items[0] == "Adobe ×2" and "Mail ×2" in items)
+    lines = am.box([("Title", ["x" * 99, ""]), ("Second", am.in_columns(items)),
+                    ("Third", am.in_columns([]))])
+    check("status box keeps its shape", {len(line) for line in lines} == {64})
     procs = {pid: {"ppid": ppid, "name": name, "args": args} for pid, ppid, name, args in (
         (10, 1, "testagent", ""), (11, 10, "zsh", "zsh -c make"),       # runs a command
         (20, 1, "testagent", ""), (21, 20, "npm", "npm exec some-mcp"),  # only an MCP server
@@ -261,8 +272,9 @@ def test_menu():
 
     down, enter = "\033[B", "\r"
     check("menu opens with the art", (shows("agents open") or shows("agent open")) and shows("q: quit"))
-    press(down)
-    shows("q: quit")
+    for _ in range(2):
+        press(down)
+        shows("q: quit")
     press(enter)
     awake = home + "/.local/state/agentmode/awake.json"
     check("menu: keep awake starts caffeinate", wait(lambda: os.path.exists(awake)))
