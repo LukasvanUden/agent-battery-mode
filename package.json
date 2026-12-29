@@ -1,0 +1,33 @@
+{
+  "name": "agent-battery-mode",
+  "version": "0.1.0",
+  "description": "Your Mac powers down, your AI agents keep working. Extreme battery saver for coding with AI agents.",
+  "license": "MIT",
+  "bin": {
+    "agentmode": "bin/agentmode"
+  },
+  "files": [
+    "bin"
+  ],
+  "os": [
+    "darwin"
+  ],
+  "scripts": {
+    "test": "/usr/bin/python3 test/test_agentmode.py"
+  },
+  "keywords": [
+    "macos",
+    "battery",
+    "low-power",
+    "apple-silicon",
+    "ai-agents",
+    "claude-code",
+    "codex",
+    "caffeinate"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/LukasvanUden/agent-battery-mode.git"
+  },
+  "homepage": "https://github.com/LukasvanUden/agent-battery-mode#readme"
+}

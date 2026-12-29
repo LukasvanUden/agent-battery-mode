@@ -1,0 +1,883 @@
+#!/usr/bin/python3
+"""Agent Battery Mode - your Mac powers down, your AI agents keep working.
+
+  agentmode            open the menu
+  agentmode on         switch on
+  agentmode off        switch off and restore everything
+  agentmode status     power draw, and what is slowed down or frozen
+  agentmode preview    show what "on" would do, without changing anything
+  agentmode bench      compare normal cores with efficiency cores
+  agentmode awake [on|display|off]   keep the Mac awake (caffeinate)
+  agentmode lid [on|off]             keep running with the lid closed (needs sudo)
+
+Settings live in ~/.config/agentmode.json
+"""
+import ctypes
+import hashlib
+import json
+import os
+import re
+import select
+import signal
+import subprocess
+import sys
+import termios
+import time
+import tty
+
+STATE_DIR = os.path.expanduser("~/.local/state/agentmode")
+CONFIG = os.path.expanduser("~/.config/agentmode.json")
+TICK = 2              # seconds between two looks at the frontmost app
+SCAN = 6              # seconds between two looks at all processes
+APP_GRACE = 20        # an app must be in the background this long before it is frozen
+WORK_GRACE = 5        # commands shorter than this stay on the fast cores
+COLIMA_IDLE = 600     # Colima must have no containers for this long before it is stopped
+
+DEFAULTS = {
+    "brightness": 0.25,         # dim to at most this, null = leave alone
+    "display_off_after": 300,   # seconds without input, 0 = never
+    "freeze_apps": True,
+    "stop_idle_colima": False,
+    "never_touch": [],          # e.g. ["Notion"]
+    "quit_apps": [],            # quit when switching on, e.g. ["Creative Cloud"]
+}
+
+# Programs that are agents themselves. They and their MCP servers are left alone.
+AGENTS = {"claude", "codex", "opencode", "aider", "gemini", "cursor-agent",
+          "openclaw", "openclaw-gateway"}
+# Heavy work, even when it got detached from its agent.
+WORK = {"node", "next-server", "chrome-headless-shell", "ffmpeg", "ffmpeg-mac",
+        "esbuild", "tsc", "vitest", "webpack", "cargo", "rustc", "go", "swiftc",
+        "swift-frontend", "xcodebuild", "clang", "godot", "blender", "deno", "bun",
+        "com.apple.Virtualization.VirtualMachine"}
+# Background services: slow down only. Frozen, they could hang the Finder.
+SERVICES = ("/Adobe", "/Dropbox.app/", "/Google Drive.app/", "/OneDrive.app/",
+            "/FigmaAgent.app/", "/GoogleUpdater.app/")
+BROWSERS = {"com.google.chrome", "com.apple.safari", "org.mozilla.firefox",
+            "company.thebrowser.browser", "com.brave.browser", "com.microsoft.edgemac",
+            "com.openai.atlas", "company.thebrowser.dia", "com.vivaldi.vivaldi"}
+# Never frozen: terminals and editors (agents run inside them), Finder, Simulator.
+NEVER_FREEZE = ("com.anthropic.", "com.openai.", "com.apple.finder",
+                "com.apple.terminal", "com.googlecode.iterm2", "dev.warp.",
+                "com.mitchellh.ghostty", "net.kovidgoyal.kitty", "org.alacritty",
+                "com.microsoft.vscode", "com.todesktop.", "com.exafunction.",
+                "com.google.antigravity", "dev.zed.", "com.jetbrains.",
+                "com.apple.dt.", "com.apple.iphonesimulator",
+                "com.apple.activitymonitor", "com.docker.")
+
+
+# ---------- Reading the system ----------
+
+def run(*command, timeout=20):
+    """Output of a command, or "" if it failed."""
+    try:
+        r = subprocess.run(command, capture_output=True, text=True, timeout=timeout,
+                           errors="replace", env={**os.environ, "LC_ALL": "C"})
+        return r.stdout if r.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def load_config():
+    config = dict(DEFAULTS)
+    try:
+        with open(CONFIG) as f:
+            config.update(json.load(f))
+    except FileNotFoundError:
+        pass
+    except ValueError as error:
+        sys.exit("Cannot read %s: %s" % (CONFIG, error))
+    return config
+
+
+def save_config(config):
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    with open(CONFIG + ".new", "w") as f:
+        json.dump(config, f, indent=2)
+    os.replace(CONFIG + ".new", CONFIG)
+
+
+def short_name(path):
+    if path.startswith("/"):
+        return path.rsplit("/", 1)[-1]
+    return path.split(" ", 1)[0].rstrip(":")
+
+
+def processes():
+    """The user's own processes as {pid: {ppid, pri, start, path, name, args}}."""
+    found, args = {}, {}
+    for line in run("ps", "-Axo", "pid=,args=").splitlines():
+        pid, _, rest = line.strip().partition(" ")
+        if pid.isdigit():
+            args[int(pid)] = rest
+    for line in run("ps", "-Axo", "pid=,ppid=,uid=,pri=,lstart=,comm=").splitlines():
+        t = line.split(None, 9)
+        if len(t) == 10 and int(t[2]) == os.getuid():
+            found[int(t[0])] = {"ppid": int(t[1]), "pri": int(t[3]),
+                                "start": " ".join(t[4:9]), "path": t[9],
+                                "name": short_name(t[9]), "args": args.get(int(t[0]), "")}
+    return found
+
+
+def age(p):
+    return time.time() - time.mktime(time.strptime(p["start"], "%a %b %d %H:%M:%S %Y"))
+
+
+def dock_apps():
+    """Apps with a Dock icon as {pid: {name, bundle}}."""
+    found, name, bundle = {}, "", ""
+    for line in run("lsappinfo", "list").splitlines():
+        head = re.match(r'\s*\d+\) "(.*?)" ASN:', line)
+        if head:
+            name, bundle = head.group(1), ""
+        elif "bundleID=" in line:
+            bundle = line.split("=", 1)[1].strip().strip('"').lower()
+        else:
+            m = re.match(r'\s*pid = (\d+) .*type="Foreground"', line)
+            if m:
+                found[int(m.group(1))] = {"name": name, "bundle": bundle}
+    return found
+
+
+def frontmost():
+    m = re.search(r'"pid"=(\d+)', run("lsappinfo", "info", "-only", "pid",
+                                      run("lsappinfo", "front").strip()))
+    return int(m.group(1)) if m else None
+
+
+def busy_pids():
+    """Processes that hold the Mac awake: music, calls, downloads."""
+    text = run("pmset", "-g", "assertions")
+    return {int(x) for x in re.findall(r"pid (\d+)\(", text) +
+            re.findall(r"[Cc]reated for PID:? *(\d+)", text)}
+
+
+def power():
+    """(watts used, watts from the charger, battery percent)"""
+    text = run("ioreg", "-rn", "AppleSmartBattery")
+
+    def value(name):
+        m = re.search(r'"%s"\s*=\s*(\d+)' % name, text)
+        return int(m.group(1)) / 1000 if m else 0
+    m = re.search(r"(\d+)%", run("pmset", "-g", "batt"))
+    return value("SystemLoad"), value("SystemPowerIn"), int(m.group(1)) if m else None
+
+
+def idle_seconds():
+    m = re.search(r'"HIDIdleTime" = (\d+)', run("ioreg", "-c", "IOHIDSystem", "-d", "4", "-r"))
+    return int(m.group(1)) / 1e9 if m else 0
+
+
+def brightness(new=None):
+    """Runs in its own process, because Apple's graphics libraries do not survive fork()."""
+    text = run("/usr/bin/python3", os.path.realpath(__file__), "_brightness",
+               *([] if new is None else [str(new)]))
+    return float(text) if text.strip() else None
+
+
+def _brightness(args):
+    cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    ds = ctypes.CDLL("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices")
+    display, value = cg.CGMainDisplayID(), ctypes.c_float()
+    if args:
+        ds.DisplayServicesSetBrightness(display, ctypes.c_float(float(args[0])))
+    if ds.DisplayServicesGetBrightness(display, ctypes.byref(value)) == 0:
+        print(value.value)
+
+
+# ---------- Deciding ----------
+
+def descendants(procs, roots):
+    children = {}
+    for pid, p in procs.items():
+        children.setdefault(p["ppid"], []).append(pid)
+    found, todo = set(), list(roots)
+    while todo:
+        pid = todo.pop()
+        if pid in procs and pid not in found:
+            found.add(pid)
+            todo += children.get(pid, [])
+    return found
+
+
+def protected(name, config):
+    return any(n.lower() in name.lower() for n in config["never_touch"])
+
+
+def is_mcp(args):
+    """Agents start MCP servers directly, or through a wrapper using "$@"."""
+    if "shell-snapshots/" in args:      # a command from Claude Code's Bash tool
+        return False
+    return "mcp" in args.lower() or '"$@"' in args
+
+
+def is_agent_work(pid, procs):
+    """True: work of an agent. False: an agent or MCP server. None: neither."""
+    if procs[pid]["name"] in AGENTS:
+        return False
+    child, parent = pid, procs[pid]["ppid"]
+    while parent in procs:
+        if procs[parent]["name"] in AGENTS:
+            return not is_mcp(procs[child]["args"])
+        child, parent = parent, procs[parent]["ppid"]
+    return None
+
+
+def plan(procs, apps, front, busy, config):
+    """Only decides: (pids for the efficiency cores, freezable apps {pid: process tree})."""
+    slow, freeze = set(), {}
+    own = {os.getpid(), os.getppid()}
+    for pid, p in procs.items():
+        if pid in own or protected(p["path"], config):
+            continue
+        work = is_agent_work(pid, procs)
+        if work is None:
+            work = p["name"] in WORK or any(s in p["path"] for s in SERVICES)
+        if work and age(p) >= WORK_GRACE:
+            slow.add(pid)
+    for pid, app in apps.items():
+        if pid == front or pid not in procs or protected(app["name"], config):
+            continue
+        tree = descendants(procs, [pid])
+        if app["bundle"] in BROWSERS:
+            slow |= tree
+        elif (config["freeze_apps"] and app["bundle"]
+              and not app["bundle"].startswith(NEVER_FREEZE)
+              and not tree & busy
+              and not any(procs[k]["name"] in AGENTS for k in tree)):
+            freeze[pid] = tree
+    for tree in freeze.values():
+        slow -= tree
+    if front in procs and apps.get(front, {}).get("bundle") in BROWSERS:
+        slow -= descendants(procs, [front])     # the browser you look at stays fast
+    return slow, freeze
+
+
+# ---------- State ----------
+
+def state_file(name):
+    return os.path.join(STATE_DIR, name)
+
+
+def read_json(name):
+    try:
+        with open(state_file(name)) as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return None
+
+
+def write_json(name, data):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(state_file(name + ".new"), "w") as f:
+        json.dump(data, f)
+    os.replace(state_file(name + ".new"), state_file(name))
+
+
+def remove(name):
+    try:
+        os.remove(state_file(name))
+    except FileNotFoundError:
+        pass
+
+
+def boot_time():
+    m = re.search(r"sec = (\d+)", run("sysctl", "-n", "kern.boottime"))
+    return m.group(1) if m else ""
+
+
+def log(text):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(state_file("log"), "a") as f:
+        f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + text + "\n")
+
+
+def same(pid, start, procs):
+    """Guards against a pid that was reused by another process."""
+    return pid in procs and procs[pid]["start"] == start
+
+
+def send(pid, sig):
+    try:
+        os.kill(pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def efficiency_cores(pids, on):
+    for pid in pids:
+        run("taskpolicy", "-b" if on else "-B", "-p", str(pid))
+
+
+def thaw(state, pids, procs):
+    for pid in pids:
+        start = state["frozen"].pop(str(pid), None)
+        if start and same(pid, start, procs):
+            send(pid, signal.SIGCONT)
+
+
+def release(state, pids, procs):
+    """Back to all cores, including children that inherited the limit."""
+    ours = [p for p in pids if same(p, state["slowed"].get(str(p)), procs)]
+    before = set(state["slow_before"])
+    efficiency_cores([p for p in descendants(procs, ours)
+                      if p in ours or p not in before], False)
+    for pid in pids:
+        state["slowed"].pop(str(pid), None)
+
+
+def restore(state):
+    if state["boot"] == boot_time():
+        procs = processes()
+        thaw(state, [int(p) for p in state["frozen"]], procs)
+        release(state, [int(p) for p in state["slowed"]], procs)
+        # Children whose slowed parent is gone already. Two passes, because
+        # slowed children can still appear during the first one.
+        before = set(state["slow_before"])
+        for wait in range(2):
+            time.sleep(wait)
+            procs = processes()
+            efficiency_cores([pid for pid, p in procs.items()
+                              if p["pri"] <= 4 and pid not in before
+                              and (p["name"] in WORK or is_agent_work(pid, procs))], False)
+    undim(state)        # also after a reboot: macOS remembers the dimmed display
+    remove("state.json")
+
+
+def dim(state, config):
+    now, target = brightness(), config["brightness"]
+    if now is not None and target is not None and now > target:
+        state["brightness"] = [now, target]
+        write_json("state.json", state)
+        brightness(target)
+
+
+def undim(state):
+    if state.get("brightness"):
+        old, dimmed = state["brightness"]
+        now = brightness()
+        if now is not None and abs(now - dimmed) < 0.03:    # unless changed by hand
+            brightness(old)
+        state["brightness"] = None
+
+
+# ---------- Watcher ----------
+
+class Stop(Exception):
+    pass
+
+
+def watch(state, config):
+    def stop(*_):
+        raise Stop
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    awake = subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())])
+    background_since, last_scan, last_check = {}, 0, 0
+    display_off, colima_idle_since = False, None
+    try:
+        while True:
+            now, front = time.time(), frontmost()
+            if str(front) in state["frozen"] or str(front) in state["slowed"]:
+                procs = processes()
+                tree = descendants(procs, [front])
+                thaw(state, [p for p in tree if str(p) in state["frozen"]], procs)
+                release(state, [p for p in tree if str(p) in state["slowed"]], procs)
+                write_json("state.json", state)
+            if now - last_scan >= SCAN:
+                last_scan = now
+                config = apply_changes(state, config)
+                scan(state, config, front, background_since, now)
+            if now - last_check >= 30:
+                last_check = now
+                if idle_seconds() < (config["display_off_after"] or float("inf")):
+                    display_off = False
+                elif not display_off and awake_mode() != "display":
+                    display_off = True
+                    run("pmset", "displaysleepnow")
+                if config["stop_idle_colima"]:
+                    colima_idle_since = check_colima(colima_idle_since, now)
+            time.sleep(TICK)
+    except Stop:
+        pass
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        awake.terminate()
+        restore(state)
+
+
+def apply_changes(state, old):
+    """Picks up settings changed in the menu while the mode is on."""
+    try:
+        new = load_config()
+    except SystemExit:      # file is broken: keep the last good settings
+        return old
+    if new["brightness"] != old["brightness"]:
+        undim(state)
+        dim(state, new)
+    if old["freeze_apps"] and not new["freeze_apps"]:
+        thaw(state, [int(p) for p in state["frozen"]], processes())
+        write_json("state.json", state)
+    return new
+
+
+def scan(state, config, front, background_since, now):
+    procs = processes()
+    slow, freeze = plan(procs, dock_apps(), front, busy_pids(), config)
+    for pid in list(background_since):
+        if pid not in freeze:
+            del background_since[pid]
+    for key in ("slowed", "frozen"):
+        state[key] = {p: s for p, s in state[key].items() if same(int(p), s, procs)}
+
+    new_slow = [p for p in slow if str(p) not in state["slowed"] and procs[p]["pri"] > 4]
+    new_frozen = []
+    for pid, tree in freeze.items():
+        if now - background_since.setdefault(pid, now) >= APP_GRACE:
+            new_frozen += [p for p in tree if str(p) not in state["frozen"]]
+    # Write down first, then act: that way everything can be undone after a crash.
+    state["slowed"].update({str(p): procs[p]["start"] for p in new_slow})
+    state["frozen"].update({str(p): procs[p]["start"] for p in new_frozen})
+    write_json("state.json", state)
+    efficiency_cores(new_slow, True)
+    for pid in new_frozen:
+        send(pid, signal.SIGSTOP)
+    if new_slow or new_frozen:
+        log("slowed: %s | frozen: %s" % (names(new_slow, procs), names(new_frozen, procs)))
+
+
+def check_colima(idle_since, now):
+    if not any(p["name"] == "limactl" for p in processes().values()):
+        return None
+    try:
+        r = subprocess.run(["docker", "ps", "-q"], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0 or r.stdout.strip():
+        return None
+    if idle_since and now - idle_since >= COLIMA_IDLE:
+        log("stopped Colima after 10 minutes without containers")
+        write_json("colima_stopped", True)
+        run("colima", "stop", timeout=120)
+        return None
+    return idle_since or now
+
+
+def start_watcher(state, config):
+    """Starts the watcher, plus a guard that cleans up if the watcher dies."""
+    if os.fork():
+        os.wait()
+        return
+    os.setsid()
+    reader, writer = os.pipe()
+    if os.fork() == 0:                      # guard
+        os.close(writer)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        redirect_output()
+        os.read(reader, 1)                  # returns once the watcher is gone
+        left = read_json("state.json")
+        if left and left["id"] == state["id"]:
+            log("watcher died, restoring everything")
+            restore(left)
+        os._exit(0)
+    if os.fork():
+        os._exit(0)
+    os.close(reader)                        # watcher
+    redirect_output()
+    state["watcher"] = os.getpid()
+    state["watcher_start"] = processes().get(os.getpid(), {}).get("start", "")
+    write_json("state.json", state)
+    try:
+        watch(state, config)
+    except BaseException as error:
+        log("error: %r" % error)
+        os._exit(1)
+    os._exit(0)
+
+
+def redirect_output():
+    os.makedirs(STATE_DIR, exist_ok=True)
+    null = os.open(os.devnull, os.O_RDONLY)
+    target = os.open(state_file("log"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    for source, fd in ((null, 0), (target, 1), (target, 2)):
+        os.dup2(source, fd)
+
+
+def count_agents(procs):
+    """Agents that were not started by another agent."""
+    def inside_agent(pid):
+        parent = procs[pid]["ppid"]
+        while parent in procs:
+            if procs[parent]["name"] in AGENTS:
+                return True
+            parent = procs[parent]["ppid"]
+        return False
+    return sum(p["name"] in AGENTS and not inside_agent(pid) for pid, p in procs.items())
+
+
+def running(state=None):
+    state = state or read_json("state.json")
+    return bool(state) and state["boot"] == boot_time() and \
+        same(state.get("watcher", -1), state.get("watcher_start"), processes())
+
+
+# ---------- Keep awake, lid ----------
+
+def awake_mode():
+    """"off", "on" or "display" (keeps the display on as well)."""
+    saved = read_json("awake.json")
+    if saved and same(saved["pid"], saved["start"], processes()):
+        return saved["mode"]
+    return "off"
+
+
+def set_awake(mode):
+    saved = read_json("awake.json")
+    if saved and same(saved["pid"], saved["start"], processes()):
+        send(saved["pid"], signal.SIGTERM)
+    remove("awake.json")
+    if mode != "off":
+        p = subprocess.Popen(["caffeinate", "-di" if mode == "display" else "-i"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        time.sleep(0.2)
+        write_json("awake.json", {"pid": p.pid, "mode": mode,
+                                  "start": processes().get(p.pid, {}).get("start", "")})
+
+
+def lid_mode():
+    return bool(re.search(r"SleepDisabled\s+1", run("pmset", "-g")))
+
+
+def set_lid(on):
+    """macOS asks for the password itself, this tool never sees it."""
+    return subprocess.call(["sudo", "pmset", "-a", "disablesleep", "1" if on else "0"]) == 0
+
+
+# ---------- Commands ----------
+
+def cmd_on():
+    state = read_json("state.json")
+    if running(state):
+        return print("Agent Battery Mode is already on.")
+    if state:
+        restore(state)
+    config = load_config()
+    state = {"boot": boot_time(), "id": time.time(), "slowed": {}, "frozen": {},
+             "brightness": None,
+             "slow_before": [pid for pid, p in processes().items() if p["pri"] <= 4]}
+    write_json("state.json", state)
+    dim(state, config)
+    open_apps = {p["name"] for p in processes().values()}
+    for app in config["quit_apps"]:
+        if app in open_apps:
+            run("osascript", "-e", "on run argv", "-e", "quit app (item 1 of argv)",
+                "-e", "end run", app)
+    start_watcher(state, config)
+    print("Agent Battery Mode is on. Switch it off with: agentmode off")
+
+
+def cmd_off():
+    state = read_json("state.json")
+    if not state:
+        print("Agent Battery Mode is not on.")
+    else:
+        if running(state):
+            send(state["watcher"], signal.SIGTERM)
+            for _ in range(60):
+                if not os.path.exists(state_file("state.json")):
+                    break
+                time.sleep(0.5)
+        left = read_json("state.json")
+        if left:
+            restore(left)
+        print("Agent Battery Mode is off, everything is restored.")
+    if read_json("colima_stopped"):
+        remove("colima_stopped")
+        print("Colima was stopped while idle. Start it again with: colima start")
+
+
+def names(pids, procs):
+    count = {}
+    for p in pids:
+        if p in procs:
+            count[procs[p]["name"]] = count.get(procs[p]["name"], 0) + 1
+    return ", ".join("%s%s" % (n, " x%d" % c if c > 1 else "")
+                     for n, c in sorted(count.items())) or "nothing"
+
+
+def cmd_status():
+    state = read_json("state.json")
+    used, charger, percent = power()
+    print("Agent Battery Mode:  %s" % ("on" if running(state) else "off"))
+    print("Keep awake:          %s" % AWAKE_TEXT[awake_mode()])
+    print("Run with lid closed: %s" % ("on" if lid_mode() else "off"))
+    print("Power:               %.1f W used, %.1f W from the charger, battery %s%%"
+          % (used, charger, percent))
+    if state:
+        procs = processes()
+        print("Efficiency cores:    " + names([int(p) for p in state["slowed"]], procs))
+        print("Frozen:              " + names([int(p) for p in state["frozen"]], procs))
+
+
+def cmd_preview():
+    config, procs, apps, front = load_config(), processes(), dock_apps(), frontmost()
+    slow, freeze = plan(procs, apps, front, busy_pids(), config)
+    untouched = [p for p in procs if is_agent_work(p, procs) is False]
+    print("In front:         " + apps.get(front, {}).get("name", "unknown"))
+    print("Efficiency cores: " + names(slow, procs))
+    print("Freeze:           " + (", ".join(sorted(apps[p]["name"] for p in freeze)) or "nothing"))
+    print("Left alone:       " + names(untouched, procs))
+
+
+AWAKE_TEXT = {"off": "off", "on": "on", "display": "on, display too"}
+
+
+def cmd_awake(mode="on"):
+    if mode not in AWAKE_TEXT:
+        sys.exit("Use: agentmode awake on|display|off")
+    set_awake(mode)
+    print("Keep awake: " + AWAKE_TEXT[awake_mode()])
+
+
+def cmd_lid(value="on"):
+    if value not in ("on", "off"):
+        sys.exit("Use: agentmode lid on|off")
+    set_lid(value == "on")
+    print("Run with lid closed: " + ("on" if lid_mode() else "off"))
+
+
+# ---------- Benchmark ----------
+
+def _work(rounds):
+    """A fixed amount of work. Prints seconds, joules and the share of fast cores."""
+    begin = time.time()
+    hashlib.pbkdf2_hmac("sha256", b"agentmode", b"bench", int(rounds))
+    seconds = time.time() - begin
+    # rusage_info_v6: a 16 byte uuid, then 64 bit fields (see sys/resource.h)
+    buffer = (ctypes.c_uint64 * 80)()
+    if ctypes.CDLL(None).proc_pid_rusage(os.getpid(), 6, buffer) != 0:
+        sys.exit("Cannot read the energy counter")
+    field = buffer[2:]
+    print(json.dumps([seconds, field[40] / 1e9, field[39] / max(field[30], 1)]))
+
+
+def cmd_bench(rounds="6000000"):
+    percent = power()[2]
+    if percent is not None and percent < 10:
+        print("Note: below 10 % battery your Mac slows itself down, which skews this.")
+    print("Four processes, the same work each time:\n")
+    total = {"normal": [0, 0], "efficiency": [0, 0]}
+    for kind in ("normal", "efficiency", "efficiency", "normal"):
+        prefix = ["taskpolicy", "-b"] if kind == "efficiency" else []
+        jobs = [subprocess.Popen(prefix + ["/usr/bin/python3", os.path.realpath(__file__),
+                                           "_work", rounds], stdout=subprocess.PIPE)
+                for _ in range(4)]
+        results = [json.loads(j.communicate()[0]) for j in jobs]
+        seconds, joules = max(r[0] for r in results), sum(r[1] for r in results)
+        fast = 100 * sum(r[2] for r in results) / len(results)
+        total[kind][0] += seconds
+        total[kind][1] += joules
+        print("  %-10s %5.1f s %7.1f J %5.1f W   %3.0f %% on fast cores"
+              % (kind, seconds, joules, joules / seconds, fast))
+    (t1, j1), (t2, j2) = total["normal"], total["efficiency"]
+    print("\nEfficiency cores: %.1fx the time, %.0f %% less CPU energy"
+          % (t2 / t1, 100 * (1 - j2 / j1)))
+
+
+# ---------- Menu ----------
+
+BRIGHTNESS = [None, 0.1, 0.25, 0.5]
+DISPLAY_OFF = [0, 60, 300, 900]
+
+
+def art(percent, on, agents, frame=0, columns=80):
+    """Left: your Mac, asleep or wide awake. Right: a battery with your real agents in it."""
+    if on:
+        screen = [["      z  ", "   z     "], ["     Z   ", "  z   z  "], ["  z      ", "    Z    "]][frame // 2 % 3]
+    else:
+        screen = [["░▒▓█▓▒░▒▓", "▓█▓▒░▒▓█▓"],
+                  ["▒▓█▓▒░▒▓█", "█▓▒░▒▓█▓▒"]][frame % 2]
+    mac = ["             ",
+           " ╭" + "─" * 9 + "╮ ",
+           " │" + screen[0] + "│ ",
+           " │" + screen[1] + "│ ",
+           " ╰" + "─" * 9 + "╯ ",
+           "▀" * 13,
+           "             "]
+
+    shown = min(agents, 5) or 1
+    robots = ["", "", ""]
+    for i in range(shown):
+        eyes = "- -" if not agents or (frame + 3 * i) % 11 == 0 else \
+               ["o o", "o o", " oo", "o o", "oo "][(frame // 2 + 2 * i) % 5]
+        hands = "╰┬─┬╯" if not agents or (frame + i) % 2 else "╰┴─┴╯"
+        for row, part in enumerate(("╭─┴─╮", "│" + eyes + "│", hands)):
+            robots[row] += " " + part
+    more = "+%d" % (agents - shown) if agents > shown else ""
+    inside = [robots[0].ljust(36), (robots[1].ljust(32) + more).ljust(36), robots[2].ljust(36)]
+    if percent is None:
+        level = " no battery".ljust(36)
+    else:
+        full = max(1, round(28 * percent / 100))
+        level = " " + "█" * full + "░" * (28 - full) + (" %d%%" % percent).rjust(6) + " "
+    battery = ["╭" + "─" * 36 + "╮ ",
+               "│" + inside[0] + "│ ",
+               "│" + inside[1] + "├╮",
+               "│" + inside[2] + "├╯",
+               "│" + level + "│ ",
+               "╰" + "─" * 36 + "╯ ",
+               ("  %s, still working" % ("%d agent%s" % (agents, "" if agents == 1 else "s"))
+                if agents else "  no agents running").ljust(39)]
+    if columns < 60:        # small window: only the battery
+        return ["  " + line for line in battery]
+    return ["  " + left + "   " + right for left, right in zip(mac, battery)]
+
+
+def step(options, value, direction):
+    index = options.index(value) if value in options else 0
+    return options[(index + direction) % len(options)]
+
+
+def menu_rows(config, view):
+    return [
+        ("Agent Battery Mode", "on" if view["on"] else "off", "slow down and freeze the rest"),
+        ("Keep Mac awake", AWAKE_TEXT[view["awake"]], "caffeinate"),
+        ("Run with lid closed", "on" if view["lid"] else "off", "asks for your password"),
+        ("Dim display to", "leave alone" if config["brightness"] is None
+         else "%d %%" % round(config["brightness"] * 100), ""),
+        ("Display off after", "%d min" % (config["display_off_after"] // 60)
+         if config["display_off_after"] else "never", "without input"),
+        ("Freeze background apps", "on" if config["freeze_apps"] else "off", ""),
+        ("Stop Colima when idle", "on" if config["stop_idle_colima"] else "off",
+         "10 min without containers"),
+    ]
+
+
+def look():
+    used, charger, percent = power()
+    return {"on": running(), "agents": count_agents(processes()), "awake": awake_mode(), "lid": lid_mode(),
+            "used": used, "charger": charger, "percent": percent}
+
+
+def draw(config, view, selected, message, frame=0):
+    bold, dim_, off = "\033[1m", "\033[2m", "\033[0m"
+    percent = view["percent"]
+    color = "\033[31m" if (percent or 100) <= 10 else "\033[33m" if (percent or 100) <= 30 else "\033[32m"
+    picture = art(percent, view["on"], view["agents"], frame, os.get_terminal_size().columns)
+    lines = [""] + [color + line + off for line in picture]
+    lines += ["", "  %sAgent Battery Mode%s   %.1f W used, %.1f W from the charger"
+              % (bold, off, view["used"], view["charger"]), ""]
+    for i, (label, value, hint) in enumerate(menu_rows(config, view)):
+        if i == 3:
+            lines += ["", "  %sWhile the mode is on%s" % (dim_, off)]
+        lines.append("  %s %-24s %-16s %s%s%s" % (
+            bold + ">" if i == selected else " ", label, value, off + dim_, hint, off))
+    if view["lid"]:
+        lines += ["", "  Lid closed: your Mac will not sleep in your bag either. Mind heat and battery."]
+    lines += ["", "  " + message, "",
+              "  %sup/down: move   enter, left/right: change   q: quit%s" % (dim_, off)]
+    sys.stdout.write("\033[H" + "".join(l + "\033[K\r\n" for l in lines) + "\033[J")
+    sys.stdout.flush()
+
+
+def read_key(wait):
+    if not select.select([0], [], [], wait)[0]:
+        return None
+    key = os.read(0, 8).decode(errors="ignore")
+    return {"\033[A": "up", "\033OA": "up", "k": "up", "\033[B": "down", "\033OB": "down",
+            "j": "down", "\033[C": "next", "\033OC": "next", "\r": "next", "\n": "next",
+            " ": "next", "\033[D": "back", "\033OD": "back",
+            "q": "quit", "\033": "quit", "\x03": "quit", "": "quit"}.get(key, "other")
+
+
+def quietly(command):
+    """Runs a command that prints, returns its last line for the menu."""
+    text = subprocess.run(["/usr/bin/python3", os.path.realpath(__file__)] + command,
+                          capture_output=True, text=True).stdout.strip()
+    return text.splitlines()[-1] if text else ""
+
+
+def change(row, direction, config, view, normal_terminal):
+    if row == 0:
+        return quietly(["off" if view["on"] else "on"])
+    if row == 1:
+        set_awake(step(list(AWAKE_TEXT), view["awake"], direction))
+        return ""
+    if row == 2:
+        normal_terminal()       # sudo needs a normal terminal for the password
+        print("\n  macOS asks for your password to change this:\n")
+        return "" if set_lid(not view["lid"]) else "Not changed."
+    if row == 3:
+        config["brightness"] = step(BRIGHTNESS, config["brightness"], direction)
+    elif row == 4:
+        config["display_off_after"] = step(DISPLAY_OFF, config["display_off_after"], direction)
+    elif row == 5:
+        config["freeze_apps"] = not config["freeze_apps"]
+    elif row == 6:
+        config["stop_idle_colima"] = not config["stop_idle_colima"]
+    save_config(config)
+    return "Saved."
+
+
+def cmd_menu():
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return print(__doc__.strip())
+    config, view, selected, message = load_config(), look(), 0, ""
+    frame, looked = 0, time.time()
+    saved = termios.tcgetattr(0)
+
+    def normal_terminal():
+        termios.tcsetattr(0, termios.TCSADRAIN, saved)
+        sys.stdout.write("\033[?25h\033[?1049l")
+        sys.stdout.flush()
+
+    def menu_terminal():
+        tty.setraw(0)
+        sys.stdout.write("\033[?1049h\033[?25l\033[2J")
+
+    menu_terminal()
+    try:
+        while True:
+            draw(config, view, selected, message, frame)
+            frame += 1
+            key = read_key(0.6)
+            if key == "quit":
+                break
+            if key in ("up", "down"):
+                selected = (selected + (1 if key == "down" else -1)) % len(menu_rows(config, view))
+                message = ""
+            elif key in ("next", "back"):
+                if selected == 0:
+                    draw(config, view, selected, "One moment...")
+                message = change(selected, 1 if key == "next" else -1, config, view, normal_terminal)
+                menu_terminal()
+                view, looked = look(), time.time()
+            elif key is None and time.time() - looked > 10:
+                view, looked = look(), time.time()
+    finally:
+        normal_terminal()
+
+
+COMMANDS = {"on": cmd_on, "off": cmd_off, "status": cmd_status, "preview": cmd_preview,
+            "bench": cmd_bench, "awake": cmd_awake, "lid": cmd_lid, "menu": cmd_menu}
+
+
+def main():
+    command, args = (sys.argv[1] if len(sys.argv) > 1 else "menu"), sys.argv[2:]
+    if sys.platform != "darwin":
+        sys.exit("Agent Battery Mode only works on macOS.")
+    if command == "_brightness":
+        _brightness(args)
+    elif command == "_work":
+        _work(args[0])
+    elif command in COMMANDS and len(args) <= (command in ("awake", "lid", "bench")):
+        COMMANDS[command](*args)
+    else:
+        print(__doc__.strip())
+        sys.exit(0 if command in ("help", "-h", "--help") else 2)
+
+
+if __name__ == "__main__":
+    main()

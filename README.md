@@ -1,0 +1,130 @@
+# Agent Battery Mode
+
+**Your Mac powers down. Your AI agents keep working.**
+
+```
+                  ╭────────────────────────────────────╮
+   ╭─────────╮    │ ╭─┴─╮ ╭─┴─╮ ╭─┴─╮ ╭─┴─╮ ╭─┴─╮      │
+   │      z  │    │ │o o│ │ oo│ │oo │ │o o│ │o o│  +2  ├╮
+   │   z     │    │ ╰┬─┬╯ ╰┴─┴╯ ╰┬─┬╯ ╰┴─┴╯ ╰┬─┬╯      ├╯
+   ╰─────────╯    │ ██████████░░░░░░░░░░░░░░░░░░   34% │
+  ▀▀▀▀▀▀▀▀▀▀▀▀▀   ╰────────────────────────────────────╯
+                    7 agents, still working
+
+  > Agent Battery Mode       on               slow down and freeze the rest
+    Keep Mac awake           off              caffeinate
+    Run with lid closed      off              asks for your password
+
+    While the mode is on
+    Dim display to           25 %
+    Display off after        5 min            without input
+    Freeze background apps   on
+    Stop Colima when idle    off              10 min without containers
+```
+
+That is the menu. The battery shows your real charge, the robots are your real agents.
+
+Coding with AI agents drains a MacBook fast. Most of that is not the agent itself, it is what
+the agent starts: tests, builds, dev servers, headless browsers, a Docker VM. macOS runs all of
+it on the fast, power-hungry cores.
+
+`agentmode` moves that work to the efficiency cores, dims the display and freezes the apps you
+are not using. One command switches it on, one restores everything.
+
+## Install
+
+```bash
+npm install -g github:LukasvanUden/agent-battery-mode
+```
+
+Needs a Mac with Apple silicon and Apple's Command Line Tools (`xcode-select --install`).
+No admin rights (only the lid switch asks for your password), nothing running while the mode is
+off, no dependencies: it is one readable Python script.
+
+## Use
+
+```bash
+agentmode            # menu
+agentmode on
+agentmode off        # restores everything
+agentmode status     # power draw, what is slowed down or frozen
+agentmode preview    # what "on" would do, without changing anything
+agentmode bench      # measure the efficiency cores on your own Mac
+```
+
+Two more switches, in the menu or as commands:
+
+```bash
+agentmode awake on        # keep the Mac awake (caffeinate). "display" keeps the display on too
+agentmode lid on          # keep running with the lid closed (pmset disablesleep, asks for sudo)
+```
+
+They are independent of the battery mode. `lid on` even survives a restart, so switch it off when
+you are done: your Mac does not sleep in your bag either, mind the heat and the battery.
+
+## What it saves
+
+Measured on one 14" MacBook Pro (M2 Pro, macOS 26.1, Low Power Mode already on), with Claude Code
+agents working:
+
+| | Off | On |
+|---|---|---|
+| Whole Mac, 5 minute average | 16.5 W | 10.8 W |
+
+The same work on the efficiency cores used about 65 % less CPU energy and took about 1.5 times as
+long (`agentmode bench`, four processes).
+
+This is one Mac and one run with a changing workload, not a lab result. Your numbers will differ.
+Pull requests with your own measurements are welcome.
+
+## What it does
+
+| What | How |
+|---|---|
+| Agents (Claude Code, Codex, ...), MCP servers, terminals, editors | left alone |
+| Tests, builds, dev servers, VMs, cloud sync, background browsers | efficiency cores (`taskpolicy`) |
+| Other apps in the background for 20 seconds | frozen (`SIGSTOP`), woken when you click them |
+| Apps playing audio, in a call or keeping the Mac awake | not frozen |
+| Display | dimmed to 25 %, off after 5 minutes without input |
+| The Mac itself | stays awake |
+
+A small watcher keeps sorting, because agents start new processes all the time. If it crashes, a
+second process notices and restores everything.
+
+## Good to know
+
+- **Work takes longer.** You have only a few efficiency cores. With many builds and tests in
+  parallel, strict test timeouts can fail even though the code is fine.
+- **Frozen means frozen.** A frozen app does nothing, so no notifications and no syncing until you
+  click it. If something hangs: `agentmode off`.
+- **Dimming uses a private Apple framework** and may break with a macOS update.
+- **It does not replace a charger.** With the display off my Mac still needed around 6 W. A 2.5 W
+  USB port was not enough. I tried.
+- **Tested on one Mac so far.** Try `agentmode preview` first.
+
+## Settings
+
+Change them in the menu or in `~/.config/agentmode.json`:
+
+```json
+{
+  "brightness": 0.25,
+  "display_off_after": 300,
+  "freeze_apps": true,
+  "stop_idle_colima": false,
+  "never_touch": ["Notion"],
+  "quit_apps": ["Creative Cloud"]
+}
+```
+
+## Test
+
+```bash
+npm test
+```
+
+The tests only touch their own dummy processes.
+
+## License
+
+MIT
