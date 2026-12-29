@@ -132,13 +132,15 @@ def test_plan():
 
     calls = []
     real, am.quietly = am.quietly, lambda command: calls.append(command)
-    for mode, direction in (("off", 1), ("full", 1), ("light", 1), ("off", -1)):
-        am.change(0, direction, config, {"mode": mode}, None)
-    am.change(1, 1, config, {"mode": "full"}, None)
+    am.change(1, 1, config, {"mode": "off"}, None)      # only remembers light
+    remembered = am.load_config()["mode"] == "light" and not calls
+    am.change(0, 1, config, {"mode": "off"}, None)
+    am.change(1, 1, config, {"mode": "light"}, None)
+    am.change(0, 1, config, {"mode": "full"}, None)
     am.quietly = real
-    check("menu has a row to turn off", calls.pop() == ["off"])
-    check("menu goes from off to full to light and back",
-          calls == [["on", "full"], ["on", "light"], ["off"], ["on", "light"]])
+    os.remove(am.CONFIG)
+    check("menu: the mode is remembered while off", remembered)
+    check("menu: on, other mode, off", calls == [["on", "light"], ["on", "full"], ["off"]])
 
 
 def test_art():
@@ -237,6 +239,8 @@ def test_mode():
         wait(lambda: slow("sleep 304"))
         am.cmd_off()
         check("light off: app is fast again", not slow("sleep 304") and not slow("sleep 305"))
+        am.cmd_on()
+        check("on without a mode uses the last one", am.current_mode() == "light")
     finally:
         am.cmd_off()
         for p in (agent, app):

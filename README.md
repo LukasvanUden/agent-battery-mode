@@ -11,8 +11,8 @@
   ▀▀▀▀▀▀▀▀▀▀▀▀▀   ╰────────────────────────────────────╯
                     7 agents open, 3 running commands
 
-  > Agent Battery Mode       on, full         slow down and freeze the rest
-    Turn off                                  restores everything
+  > Agent Battery Mode       on               off restores everything
+    Mode                     full             slow down and freeze the rest
     Keep Mac awake           off              caffeinate
     Run with lid closed      off              asks for your password
 
@@ -63,11 +63,12 @@ off, no dependencies: it is one readable Python script.
 
 ```bash
 agentmode            # menu
-agentmode on               # full mode
+agentmode on               # in the mode you used last, full at first
 agentmode on light         # light mode, also switches over from full
+agentmode on full          # and back
 agentmode off              # restores everything
 agentmode status           # power draw, what is slowed down or frozen
-agentmode preview [light]  # what "on" would do, without changing anything
+agentmode preview          # what "on" would do, without changing anything
 agentmode bench            # measure the efficiency cores on your own Mac
 ```
 
@@ -160,6 +161,7 @@ Change them in the menu or in `~/.config/agentmode.json`. Light mode only uses `
 
 ```json
 {
+  "mode": "full",
   "brightness": 0.25,
   "display_off_after": 300,
   "freeze_apps": true,

@@ -2,11 +2,12 @@
 """Agent Battery Mode - your Mac powers down, your AI agents keep working.
 
   agentmode            open the menu
-  agentmode on         full mode: everything except your agents is slowed down or frozen
-  agentmode on light   light mode: agents get the fast cores, every app stays usable
+  agentmode on         switch on, in the mode you used last
+  agentmode on full    everything except your agents is slowed down or frozen
+  agentmode on light   agents get the fast cores, every app stays usable
   agentmode off        switch off and restore everything
   agentmode status     power draw, and what is slowed down or frozen
-  agentmode preview [light]   show what "on" would do, without changing anything
+  agentmode preview [full|light]   show what "on" would do, without changing anything
   agentmode bench      compare normal cores with efficiency cores
   agentmode awake [on|display|off]   keep the Mac awake (caffeinate)
   agentmode lid [on|off]             keep running with the lid closed (needs sudo)
@@ -35,6 +36,7 @@ WORK_GRACE = 5        # commands shorter than this stay on the fast cores
 COLIMA_IDLE = 600     # Colima must have no containers for this long before it is stopped
 
 DEFAULTS = {
+    "mode": "full",             # or "light"
     "brightness": 0.25,         # dim to at most this, null = leave alone
     "display_off_after": 300,   # seconds without input, 0 = never
     "freeze_apps": True,
@@ -630,13 +632,17 @@ def set_lid(on):
 
 # ---------- Commands ----------
 
-def cmd_on(mode="full"):
+def cmd_on(mode=None):
+    config = load_config()
+    mode = mode or config["mode"]
     if mode not in ("full", "light"):
         sys.exit("Use: agentmode on [full|light]")
+    if mode != config["mode"]:
+        config["mode"] = mode
+        save_config(config)
     if current_mode() == mode:
         return print("Agent Battery Mode is already on (%s)." % mode)
     switch_off()        # the other mode, or what a crash left behind
-    config = load_config()
     state = {"boot": boot_time(), "id": time.time(), "mode": mode, "slowed": {}, "frozen": {},
              "brightness": None,
              "slow_before": [pid for pid, p in processes().items() if p["pri"] <= 4]}
@@ -756,7 +762,8 @@ def cmd_status():
     print("\n".join(box(sections)))
 
 
-def cmd_preview(mode="full"):
+def cmd_preview(mode=None):
+    mode = mode or load_config()["mode"]
     if mode not in ("full", "light"):
         sys.exit("Use: agentmode preview [full|light]")
     config, procs, apps, front = load_config(), processes(), dock_apps(), frontmost()
@@ -770,7 +777,7 @@ def cmd_preview(mode="full"):
 
 
 MODE_TEXT = {"off": "off", "full": "on, full", "light": "on, light"}
-MODE_HINT = {"off": "full or light", "full": "slow down and freeze the rest",
+MODE_HINT = {"full": "slow down and freeze the rest",
              "light": "agents first, every app stays usable"}
 AWAKE_TEXT = {"off": "off", "on": "on", "display": "on, display too"}
 
@@ -883,9 +890,11 @@ def step(options, value, direction):
 
 
 def menu_rows(config, view):
+    on = view["mode"] != "off"
+    mode = view["mode"] if on else config["mode"]
     return [
-        ("Agent Battery Mode", MODE_TEXT[view["mode"]], MODE_HINT[view["mode"]]),
-        ("Turn off", "", "already off" if view["mode"] == "off" else "restores everything"),
+        ("Agent Battery Mode", "on" if on else "off", "off restores everything" if on else ""),
+        ("Mode", mode, MODE_HINT.get(mode, "")),
         ("Keep Mac awake", AWAKE_TEXT[view["awake"]], "caffeinate"),
         ("Run with lid closed", "on" if view["lid"] else "off", "asks for your password"),
         ("Dim display to", "leave alone" if config["brightness"] is None
@@ -944,11 +953,15 @@ def quietly(command):
 
 
 def change(row, direction, config, view, normal_terminal):
+    on = view["mode"] != "off"
+    if on:
+        config["mode"] = view["mode"]
     if row == 0:
-        mode = step(list(MODE_TEXT), view["mode"], direction)
-        return quietly(["off"] if mode == "off" else ["on", mode])
+        return quietly(["off"] if on else ["on", config["mode"]])
     if row == 1:
-        return quietly(["off"])
+        config["mode"] = "full" if config["mode"] == "light" else "light"
+        if on:
+            return quietly(["on", config["mode"]])
     if row == 2:
         set_awake(step(list(AWAKE_TEXT), view["awake"], direction))
         return ""
