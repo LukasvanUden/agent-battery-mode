@@ -101,10 +101,15 @@ def test_rules():
 def test_art():
     sizes = {len(line) for on in (True, False) for agents in (0, 1, 5, 12, 120)
              for percent in (None, 0, 3, 50, 100) for frame in range(60)
-             for line in am.art(percent, on, agents, frame)}
+             for line in am.art(percent, on, agents, agents // 2, frame)}
     check("art keeps its shape", len(sizes) == 1)
-    narrow = {len(line) for line in am.art(50, True, 12, 0, 50)}
+    narrow = {len(line) for line in am.art(50, True, 12, 3, 0, 50)}
     check("art fits a small window", max(narrow) <= 50)
+    procs = {pid: {"ppid": ppid, "name": name, "args": args} for pid, ppid, name, args in (
+        (10, 1, "testagent", ""), (11, 10, "zsh", "zsh -c make"),       # runs a command
+        (20, 1, "testagent", ""), (21, 20, "npm", "npm exec some-mcp"),  # only an MCP server
+        (12, 11, "testagent", ""), (30, 1, "node", "node x"))}           # nested, unrelated
+    check("counts open and busy agents", am.count_agents(procs) == (2, 1))
 
 
 def test_mode():
@@ -193,7 +198,7 @@ def test_menu():
         os.write(fd, keys.encode())
 
     down, enter = "\033[B", "\r"
-    check("menu opens with the art", (shows("still working") or shows("no agents")) and shows("q: quit"))
+    check("menu opens with the art", (shows("agents open") or shows("agent open")) and shows("q: quit"))
     press(down)
     shows("q: quit")
     press(enter)

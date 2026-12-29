@@ -5,11 +5,11 @@
 ```
                   ╭────────────────────────────────────╮
    ╭─────────╮    │ ╭─┴─╮ ╭─┴─╮ ╭─┴─╮ ╭─┴─╮ ╭─┴─╮      │
-   │      z  │    │ │o o│ │ oo│ │oo │ │o o│ │o o│  +2  ├╮
-   │   z     │    │ ╰┬─┬╯ ╰┴─┴╯ ╰┬─┬╯ ╰┴─┴╯ ╰┬─┬╯      ├╯
+   │      z  │    │ │o o│ │ oo│ │oo │ │- -│ │- -│  +2  ├╮
+   │   z     │    │ ╰┬─┬╯ ╰┴─┴╯ ╰┬─┬╯ ╰┬─┬╯ ╰┬─┬╯      ├╯
    ╰─────────╯    │ ██████████░░░░░░░░░░░░░░░░░░   34% │
   ▀▀▀▀▀▀▀▀▀▀▀▀▀   ╰────────────────────────────────────╯
-                    7 agents, still working
+                    7 agents open, 3 running commands
 
   > Agent Battery Mode       on               slow down and freeze the rest
     Keep Mac awake           off              caffeinate
@@ -22,7 +22,9 @@
     Stop Colima when idle    off              10 min without containers
 ```
 
-That is the menu. The battery shows your real charge, the robots are your real agents.
+That is the menu, and it shows real data: your charge, and one robot per open agent. Robots that
+are awake are running a command right now. The others are thinking or waiting for you, which looks
+the same from outside.
 
 Coding with AI agents drains a MacBook fast. Most of that is not the agent itself, it is what
 the agent starts: tests, builds, dev servers, headless browsers, a Docker VM. macOS runs all of

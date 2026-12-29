@@ -505,15 +505,24 @@ def redirect_output():
 
 
 def count_agents(procs):
-    """Agents that were not started by another agent."""
-    def inside_agent(pid):
-        parent = procs[pid]["ppid"]
+    """(open agents, how many of them are running a command right now)
+
+    An agent that only thinks looks the same from outside as one that waits for you,
+    so only commands count as busy. Agents started by another agent are not counted.
+    """
+    busy = set()
+    agents = set()
+    for pid, p in procs.items():
+        top, parent = None, pid
         while parent in procs:
             if procs[parent]["name"] in AGENTS:
-                return True
+                top = parent
             parent = procs[parent]["ppid"]
-        return False
-    return sum(p["name"] in AGENTS and not inside_agent(pid) for pid, p in procs.items())
+        if top:
+            agents.add(top)
+            if is_agent_work(pid, procs):
+                busy.add(top)
+    return len(agents), len(busy)
 
 
 def running(state=None):
@@ -692,8 +701,9 @@ BRIGHTNESS = [None, 0.1, 0.25, 0.5]
 DISPLAY_OFF = [0, 60, 300, 900]
 
 
-def art(percent, on, agents, frame=0, columns=80):
-    """Left: your Mac, asleep or wide awake. Right: a battery with your real agents in it."""
+def art(percent, on, agents, busy, frame=0, columns=80):
+    """Left: your Mac, asleep while the mode is on. Right: your real battery level, with
+    your real agents in it. Those running a command are awake, the others have eyes shut."""
     if on:
         screen = [["      z  ", "   z     "], ["     Z   ", "  z   z  "], ["  z      ", "    Z    "]][frame // 2 % 3]
     else:
@@ -710,9 +720,9 @@ def art(percent, on, agents, frame=0, columns=80):
     shown = min(agents, 5) or 1
     robots = ["", "", ""]
     for i in range(shown):
-        eyes = "- -" if not agents or (frame + 3 * i) % 11 == 0 else \
+        eyes = "- -" if i >= busy or (frame + 3 * i) % 11 == 0 else \
                ["o o", "o o", " oo", "o o", "oo "][(frame // 2 + 2 * i) % 5]
-        hands = "╰┬─┬╯" if not agents or (frame + i) % 2 else "╰┴─┴╯"
+        hands = "╰┬─┬╯" if i >= busy or (frame + i) % 2 else "╰┴─┴╯"
         for row, part in enumerate(("╭─┴─╮", "│" + eyes + "│", hands)):
             robots[row] += " " + part
     more = "+%d" % (agents - shown) if agents > shown else ""
@@ -728,8 +738,8 @@ def art(percent, on, agents, frame=0, columns=80):
                "│" + inside[2] + "├╯",
                "│" + level + "│ ",
                "╰" + "─" * 36 + "╯ ",
-               ("  %s, still working" % ("%d agent%s" % (agents, "" if agents == 1 else "s"))
-                if agents else "  no agents running").ljust(39)]
+               ("  %d agent%s open, %d running commands" % (agents, "" if agents == 1 else "s", busy)
+                if agents else "  no agents open").ljust(39)]
     if columns < 60:        # small window: only the battery
         return ["  " + line for line in battery]
     return ["  " + left + "   " + right for left, right in zip(mac, battery)]
@@ -765,7 +775,7 @@ def draw(config, view, selected, message, frame=0):
     bold, dim_, off = "\033[1m", "\033[2m", "\033[0m"
     percent = view["percent"]
     color = "\033[31m" if (percent or 100) <= 10 else "\033[33m" if (percent or 100) <= 30 else "\033[32m"
-    picture = art(percent, view["on"], view["agents"], frame, os.get_terminal_size().columns)
+    picture = art(percent, view["on"], *view["agents"], frame, os.get_terminal_size().columns)
     lines = [""] + [color + line + off for line in picture]
     lines += ["", "  %sAgent Battery Mode%s   %.1f W used, %.1f W from the charger"
               % (bold, off, view["used"], view["charger"]), ""]
