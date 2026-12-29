@@ -2,10 +2,11 @@
 """Agent Battery Mode - your Mac powers down, your AI agents keep working.
 
   agentmode            open the menu
-  agentmode on         switch on
+  agentmode on         full mode: everything except your agents is slowed down or frozen
+  agentmode on light   light mode: agents get the fast cores, every app stays usable
   agentmode off        switch off and restore everything
   agentmode status     power draw, and what is slowed down or frozen
-  agentmode preview    show what "on" would do, without changing anything
+  agentmode preview [light]   show what "on" would do, without changing anything
   agentmode bench      compare normal cores with efficiency cores
   agentmode awake [on|display|off]   keep the Mac awake (caffeinate)
   agentmode lid [on|off]             keep running with the lid closed (needs sudo)
@@ -221,6 +222,10 @@ def protected(name, config):
     return any(n.lower() in name.lower() for n in config["never_touch"])
 
 
+def is_service(p):
+    return any(s in p["path"] for s in SERVICES)
+
+
 def is_mcp(args):
     """Agents start MCP servers directly, or through a wrapper using "$@"."""
     if "shell-snapshots/" in args:      # a command from Claude Code's Bash tool
@@ -240,16 +245,22 @@ def is_agent_work(pid, procs):
     return None
 
 
-def plan(procs, apps, front, busy, config):
-    """Only decides: (pids for the efficiency cores, freezable apps {pid: process tree})."""
+def plan(procs, apps, front, busy, config, mode="full"):
+    """Only decides: (pids for the efficiency cores, background apps {pid: process tree}).
+
+    Full mode freezes these background apps, light mode only slows them down.
+    """
+    if mode == "light":
+        return plan_light(procs, apps, front, busy, config)
     slow, freeze = set(), {}
     own = {os.getpid(), os.getppid()}
+    in_front = descendants(procs, [front])
     for pid, p in procs.items():
         if pid in own or protected(p["path"], config):
             continue
         work = is_agent_work(pid, procs)
         if work is None:
-            work = p["name"] in WORK or any(s in p["path"] for s in SERVICES)
+            work = p["name"] in WORK or (is_service(p) and pid not in in_front)
         if work and age(p) >= WORK_GRACE:
             slow.add(pid)
     for pid, app in apps.items():
@@ -261,13 +272,33 @@ def plan(procs, apps, front, busy, config):
         elif (config["freeze_apps"] and app["bundle"]
               and not app["bundle"].startswith(NEVER_FREEZE)
               and not tree & busy
+              and is_agent_work(pid, procs) is None     # a browser an agent opened
               and not any(procs[k]["name"] in AGENTS for k in tree)):
             freeze[pid] = tree
     for tree in freeze.values():
         slow -= tree
     if front in procs and apps.get(front, {}).get("bundle") in BROWSERS:
-        slow -= descendants(procs, [front])     # the browser you look at stays fast
+        slow -= in_front        # the browser you look at stays fast
     return slow, freeze
+
+
+def plan_light(procs, apps, front, busy, config):
+    """Agents and all their work stay fast. Only what you are not using makes room."""
+    background, in_apps = {}, set()
+    for pid, app in apps.items():
+        tree = descendants(procs, [pid])
+        in_apps |= tree
+        if (pid != front and pid in procs and app["bundle"]
+                and not protected(app["name"], config)
+                and (app["bundle"] in BROWSERS or not app["bundle"].startswith(NEVER_FREEZE))
+                and not tree & busy
+                and is_agent_work(pid, procs) is None
+                and not any(procs[k]["name"] in AGENTS for k in tree)):
+            background[pid] = tree
+    slow = {pid for pid, p in procs.items()
+            if is_service(p) and pid not in in_apps and not protected(p["path"], config)
+            and is_agent_work(pid, procs) is None}
+    return slow, background
 
 
 # ---------- State ----------
@@ -362,6 +393,8 @@ def restore(state):
 
 
 def dim(state, config):
+    if state["mode"] == "light":
+        return
     now, target = brightness(), config["brightness"]
     if now is not None and target is not None and now > target:
         state["brightness"] = [now, target]
@@ -406,7 +439,7 @@ def watch(state, config):
                 last_scan = now
                 config = apply_changes(state, config)
                 scan(state, config, front, background_since, now)
-            if now - last_check >= 30:
+            if state["mode"] == "full" and now - last_check >= 30:
                 last_check = now
                 if idle_seconds() < (config["display_off_after"] or float("inf")):
                     display_off = False
@@ -441,18 +474,22 @@ def apply_changes(state, old):
 
 def scan(state, config, front, background_since, now):
     procs = processes()
-    slow, freeze = plan(procs, dock_apps(), front, busy_pids(), config)
+    slow, background = plan(procs, dock_apps(), front, busy_pids(), config, state["mode"])
     for pid in list(background_since):
-        if pid not in freeze:
+        if pid not in background:
             del background_since[pid]
     for key in ("slowed", "frozen"):
         state[key] = {p: s for p, s in state[key].items() if same(int(p), s, procs)}
 
-    new_slow = [p for p in slow if str(p) not in state["slowed"] and procs[p]["pri"] > 4]
     new_frozen = []
-    for pid, tree in freeze.items():
-        if now - background_since.setdefault(pid, now) >= APP_GRACE:
+    for pid, tree in background.items():
+        if now - background_since.setdefault(pid, now) < APP_GRACE:
+            continue
+        if state["mode"] == "light":
+            slow |= tree
+        else:
             new_frozen += [p for p in tree if str(p) not in state["frozen"]]
+    new_slow = [p for p in slow if str(p) not in state["slowed"] and procs[p]["pri"] > 4]
     # Write down first, then act: that way everything can be undone after a crash.
     state["slowed"].update({str(p): procs[p]["start"] for p in new_slow})
     state["frozen"].update({str(p): procs[p]["start"] for p in new_frozen})
@@ -485,6 +522,10 @@ def start_watcher(state, config):
     """Starts the watcher, plus a guard that cleans up if the watcher dies."""
     if os.fork():
         os.wait()
+        for _ in range(50):         # until the watcher has reported in
+            if running():
+                break
+            time.sleep(0.1)
         return
     os.setsid()
     reader, writer = os.pipe()
@@ -548,6 +589,12 @@ def running(state=None):
         same(state.get("watcher", -1), state.get("watcher_start"), processes())
 
 
+def current_mode():
+    """"off", "full" or "light"."""
+    state = read_json("state.json")
+    return state.get("mode", "full") if running(state) else "off"
+
+
 # ---------- Keep awake, lid ----------
 
 def awake_mode():
@@ -583,42 +630,49 @@ def set_lid(on):
 
 # ---------- Commands ----------
 
-def cmd_on():
-    state = read_json("state.json")
-    if running(state):
-        return print("Agent Battery Mode is already on.")
-    if state:
-        restore(state)
+def cmd_on(mode="full"):
+    if mode not in ("full", "light"):
+        sys.exit("Use: agentmode on [full|light]")
+    if current_mode() == mode:
+        return print("Agent Battery Mode is already on (%s)." % mode)
+    switch_off()        # the other mode, or what a crash left behind
     config = load_config()
-    state = {"boot": boot_time(), "id": time.time(), "slowed": {}, "frozen": {},
+    state = {"boot": boot_time(), "id": time.time(), "mode": mode, "slowed": {}, "frozen": {},
              "brightness": None,
              "slow_before": [pid for pid, p in processes().items() if p["pri"] <= 4]}
     write_json("state.json", state)
     dim(state, config)
     open_apps = {p["name"] for p in processes().values()}
     for app in config["quit_apps"]:
-        if app in open_apps:
+        if mode == "full" and app in open_apps:
             run("osascript", "-e", "on run argv", "-e", "quit app (item 1 of argv)",
                 "-e", "end run", app)
     start_watcher(state, config)
-    print("Agent Battery Mode is on. Switch it off with: agentmode off")
+    print("Agent Battery Mode is on (%s). Switch it off with: agentmode off" % mode)
+
+
+def switch_off():
+    """True if there was something to switch off."""
+    state = read_json("state.json")
+    if not state:
+        return False
+    if running(state):
+        send(state["watcher"], signal.SIGTERM)
+        for _ in range(60):
+            if not os.path.exists(state_file("state.json")):
+                break
+            time.sleep(0.5)
+    left = read_json("state.json")
+    if left:
+        restore(left)
+    return True
 
 
 def cmd_off():
-    state = read_json("state.json")
-    if not state:
-        print("Agent Battery Mode is not on.")
-    else:
-        if running(state):
-            send(state["watcher"], signal.SIGTERM)
-            for _ in range(60):
-                if not os.path.exists(state_file("state.json")):
-                    break
-                time.sleep(0.5)
-        left = read_json("state.json")
-        if left:
-            restore(left)
+    if switch_off():
         print("Agent Battery Mode is off, everything is restored.")
+    else:
+        print("Agent Battery Mode is not on.")
     if read_json("colima_stopped"):
         remove("colima_stopped")
         print("Colima was stopped while idle. Start it again with: colima start")
@@ -636,7 +690,7 @@ def names(pids, procs):
 def cmd_status():
     state = read_json("state.json")
     used, charger, percent = power()
-    print("Agent Battery Mode:  %s" % ("on" if running(state) else "off"))
+    print("Agent Battery Mode:  %s" % MODE_TEXT[current_mode()])
     print("Keep awake:          %s" % AWAKE_TEXT[awake_mode()])
     print("Run with lid closed: %s" % ("on" if lid_mode() else "off"))
     print("Power:               %.1f W used, %.1f W from the charger, battery %s%%"
@@ -647,16 +701,22 @@ def cmd_status():
         print("Frozen:              " + names([int(p) for p in state["frozen"]], procs))
 
 
-def cmd_preview():
+def cmd_preview(mode="full"):
+    if mode not in ("full", "light"):
+        sys.exit("Use: agentmode preview [full|light]")
     config, procs, apps, front = load_config(), processes(), dock_apps(), frontmost()
-    slow, freeze = plan(procs, apps, front, busy_pids(), config)
+    slow, background = plan(procs, apps, front, busy_pids(), config, mode)
     untouched = [p for p in procs if is_agent_work(p, procs) is False]
     print("In front:         " + apps.get(front, {}).get("name", "unknown"))
     print("Efficiency cores: " + names(slow, procs))
-    print("Freeze:           " + (", ".join(sorted(apps[p]["name"] for p in freeze)) or "nothing"))
-    print("Left alone:       " + names(untouched, procs))
+    print(("Slow down apps:   " if mode == "light" else "Freeze:           ")
+          + (", ".join(sorted(apps[p]["name"] for p in background)) or "nothing"))
+    print("Agents and MCP:   " + names(untouched, procs))
 
 
+MODE_TEXT = {"off": "off", "full": "on, full", "light": "on, light"}
+MODE_HINT = {"off": "full or light", "full": "slow down and freeze the rest",
+             "light": "agents first, every app stays usable"}
 AWAKE_TEXT = {"off": "off", "on": "on", "display": "on, display too"}
 
 
@@ -719,7 +779,7 @@ DISPLAY_OFF = [0, 60, 300, 900]
 
 
 def art(percent, on, agents, busy, frame=0, columns=80):
-    """Left: your Mac, asleep while the mode is on. Right: your real battery level, with
+    """Left: your Mac, asleep in full mode. Right: your real battery level, with
     your real agents in it. Those running a command are awake, the others have eyes shut."""
     if on:
         screen = [["      z  ", "   z     "], ["     Z   ", "  z   z  "], ["  z      ", "    Z    "]][frame // 2 % 3]
@@ -769,7 +829,7 @@ def step(options, value, direction):
 
 def menu_rows(config, view):
     return [
-        ("Agent Battery Mode", "on" if view["on"] else "off", "slow down and freeze the rest"),
+        ("Agent Battery Mode", MODE_TEXT[view["mode"]], MODE_HINT[view["mode"]]),
         ("Keep Mac awake", AWAKE_TEXT[view["awake"]], "caffeinate"),
         ("Run with lid closed", "on" if view["lid"] else "off", "asks for your password"),
         ("Dim display to", "leave alone" if config["brightness"] is None
@@ -784,7 +844,7 @@ def menu_rows(config, view):
 
 def look():
     used, charger, percent = power()
-    return {"on": running(), "agents": count_agents(processes()), "awake": awake_mode(), "lid": lid_mode(),
+    return {"mode": current_mode(), "agents": count_agents(processes()), "awake": awake_mode(), "lid": lid_mode(),
             "used": used, "charger": charger, "percent": percent}
 
 
@@ -792,13 +852,13 @@ def draw(config, view, selected, message, frame=0):
     bold, dim_, off = "\033[1m", "\033[2m", "\033[0m"
     percent = view["percent"]
     color = "\033[31m" if (percent or 100) <= 10 else "\033[33m" if (percent or 100) <= 30 else "\033[32m"
-    picture = art(percent, view["on"], *view["agents"], frame, os.get_terminal_size().columns)
+    picture = art(percent, view["mode"] == "full", *view["agents"], frame, os.get_terminal_size().columns)
     lines = [""] + [color + line + off for line in picture]
     lines += ["", "  %sAgent Battery Mode%s   %.1f W used, %.1f W from the charger"
               % (bold, off, view["used"], view["charger"]), ""]
     for i, (label, value, hint) in enumerate(menu_rows(config, view)):
         if i == 3:
-            lines += ["", "  %sWhile the mode is on%s" % (dim_, off)]
+            lines += ["", "  %sIn full mode%s" % (dim_, off)]
         lines.append("  %s %-24s %-16s %s%s%s" % (
             bold + ">" if i == selected else " ", label, value, off + dim_, hint, off))
     if view["lid"]:
@@ -828,7 +888,8 @@ def quietly(command):
 
 def change(row, direction, config, view, normal_terminal):
     if row == 0:
-        return quietly(["off" if view["on"] else "on"])
+        mode = step(list(MODE_TEXT), view["mode"], direction)
+        return quietly(["off"] if mode == "off" else ["on", mode])
     if row == 1:
         set_awake(step(list(AWAKE_TEXT), view["awake"], direction))
         return ""
@@ -900,7 +961,7 @@ def main():
         _brightness(args)
     elif command == "_work":
         _work(args[0])
-    elif command in COMMANDS and len(args) <= (command in ("awake", "lid", "bench")):
+    elif command in COMMANDS and len(args) <= (command in ("on", "preview", "awake", "lid", "bench")):
         COMMANDS[command](*args)
     else:
         print(__doc__.strip())

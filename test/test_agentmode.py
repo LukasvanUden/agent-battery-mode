@@ -105,6 +105,40 @@ def test_rules():
     check("brightness is back after a power cut", light[-1] == 0.8)
 
 
+def test_plan():
+    old = "Thu Jan  1 00:00:00 2026"
+    procs = {pid: {"ppid": ppid, "pri": 31, "start": old, "path": path,
+                   "name": path.rsplit("/", 1)[-1], "args": path} for pid, ppid, path in (
+        (10, 1, "testagent"), (11, 10, "node"), (12, 11, "Test Browser"),    # opened by the agent
+        (20, 1, "/Applications/Adobe Photoshop/Photoshop"), (21, 20, "helper"),
+        (30, 1, "/Library/Adobe/sync"), (40, 1, "Notes"), (50, 1, "Chrome"),
+        (60, 1, "Terminal"), (70, 1, "node"), (80, 1, "Music"))}
+    apps = {pid: {"name": procs[pid]["name"], "bundle": bundle} for pid, bundle in (
+        (12, "test.browser"), (20, "com.adobe.photoshop"), (40, "com.apple.notes"),
+        (50, "com.google.chrome"), (60, "com.apple.terminal"), (80, "com.apple.music"))}
+    config = dict(am.DEFAULTS)
+    slow, freeze = am.plan(procs, apps, 20, {80}, config)
+    check("full: agent work, background browser and services are slowed",
+          slow == {11, 12, 30, 50, 70})
+    check("full: the Adobe app you use stays fast, an agent's browser is not frozen",
+          set(freeze) == {40})
+    slow, background = am.plan(procs, apps, 20, {80}, config, "light")
+    check("light: agent work stays fast, only services are slowed at once", slow == {30})
+    check("light: background apps make room, music and terminal do not",
+          set(background) == {40, 50})
+    slow, background = am.plan(procs, apps, 40, {80}, dict(config, never_touch=["Chrome"]), "light")
+    check("light: never_touch counts here too", set(background) == {20} and slow == {30})
+
+
+    calls = []
+    real, am.quietly = am.quietly, lambda command: calls.append(command)
+    for mode, direction in (("off", 1), ("full", 1), ("light", 1), ("off", -1)):
+        am.change(0, direction, config, {"mode": mode}, None)
+    am.quietly = real
+    check("menu goes from off to full to light and back",
+          calls == [["on", "full"], ["on", "light"], ["off"], ["on", "light"]])
+
+
 def test_art():
     sizes = {len(line) for on in (True, False) for agents in (0, 1, 5, 12, 120)
              for percent in (None, 0, 3, 50, 100) for frame in range(60)
@@ -171,6 +205,27 @@ def test_mode():
         check("crash: app wakes up by itself", wait(lambda: not frozen("sleep 304")))
         check("crash: work is fast again", wait(lambda: not slow("sleep 301")))
         check("crash: no state left", wait(lambda: am.read_json("state.json") is None))
+
+        am.cmd_on("light")
+        check("light: is on at once", am.current_mode() == "light")
+        check("light: background app is slowed", wait(lambda: slow("sleep 304") and slow("sleep 305")))
+        check("light: but not frozen", not frozen("sleep 304") and not frozen("sleep 305"))
+        check("light: agent work stays fast", not slow("sleep 301") and not slow("dev-server 306"))
+        check("light: display is left alone", light() == 0.8)
+        write(FRONT, app.pid)
+        check("light: app is fast when it comes to the front",
+              wait(lambda: not slow("sleep 304") and not slow("sleep 305")))
+        write(FRONT, 0)
+        wait(lambda: slow("sleep 304"))
+        am.cmd_on("full")
+        check("light to full: work is slowed, app is frozen",
+              wait(lambda: slow("sleep 301") and frozen("sleep 304")) and am.current_mode() == "full")
+        am.cmd_on("light")
+        check("full to light: work is fast, app runs", am.current_mode() == "light"
+              and wait(lambda: not slow("sleep 301") and not frozen("sleep 304")))
+        wait(lambda: slow("sleep 304"))
+        am.cmd_off()
+        check("light off: app is fast again", not slow("sleep 304") and not slow("sleep 305"))
     finally:
         am.cmd_off()
         for p in (agent, app):
@@ -232,7 +287,7 @@ def test_menu():
     check("menu: no caffeinate left", out.strip() in ("", "Z"))
 
 
-tests = {"rules": test_rules, "art": test_art, "mode": test_mode, "menu": test_menu}
+tests = {"rules": test_rules, "plan": test_plan, "art": test_art, "mode": test_mode, "menu": test_menu}
 for name in sys.argv[1:] or tests:
     tests[name]()
 print("\n%s" % ("FAILED: " + ", ".join(failed) if failed else "all passed"))

@@ -11,11 +11,11 @@
   ▀▀▀▀▀▀▀▀▀▀▀▀▀   ╰────────────────────────────────────╯
                     7 agents open, 3 running commands
 
-  > Agent Battery Mode       on               slow down and freeze the rest
+  > Agent Battery Mode       on, full         slow down and freeze the rest
     Keep Mac awake           off              caffeinate
     Run with lid closed      off              asks for your password
 
-    While the mode is on
+    In full mode
     Dim display to           25 %
     Display off after        5 min            without input
     Freeze background apps   on
@@ -33,6 +33,21 @@ it on the fast, power-hungry cores.
 `agentmode` moves that work to the efficiency cores, dims the display and freezes the apps you
 are not using. One command switches it on, one restores everything.
 
+## Two modes
+
+| | Full | Light |
+|---|---|---|
+| For | on battery, only the agents matter | you keep working next to your agents |
+| Agents | fast cores | fast cores |
+| Their tests, builds, dev servers | efficiency cores | fast cores |
+| Apps in the background | frozen | efficiency cores, still running |
+| The app in front | fast | fast |
+| Cloud sync and updaters | efficiency cores | efficiency cores |
+| Display | dimmed, then off | left alone |
+
+Light mode is about performance for your agents, not about battery. What it saves is not measured
+yet.
+
 ## Install
 
 ```bash
@@ -47,11 +62,12 @@ off, no dependencies: it is one readable Python script.
 
 ```bash
 agentmode            # menu
-agentmode on
-agentmode off        # restores everything
-agentmode status     # power draw, what is slowed down or frozen
-agentmode preview    # what "on" would do, without changing anything
-agentmode bench      # measure the efficiency cores on your own Mac
+agentmode on               # full mode
+agentmode on light         # light mode, also switches over from full
+agentmode off              # restores everything
+agentmode status           # power draw, what is slowed down or frozen
+agentmode preview [light]  # what "on" would do, without changing anything
+agentmode bench            # measure the efficiency cores on your own Mac
 ```
 
 Two more switches, in the menu or as commands:
@@ -65,6 +81,8 @@ They are independent of the battery mode. `lid on` even survives a restart, so s
 you are done: your Mac does not sleep in your bag either, mind the heat and the battery.
 
 ## What it saves
+
+All numbers are for full mode.
 
 Measured on one 14" MacBook Pro (M2 Pro, macOS 26.1, Low Power Mode already on), with Claude Code
 agents working:
@@ -91,7 +109,7 @@ Something missing? Add its command name to `agents` in the settings, or open a p
 Terminals and editors are never frozen, so an agent the tool does not know keeps running too. Its
 tests and builds may still move to the efficiency cores.
 
-## What it does
+## What full mode does
 
 | What | How |
 |---|---|
@@ -107,7 +125,7 @@ second process notices and restores everything.
 
 ## Good to know
 
-- **Work takes longer.** You have only a few efficiency cores. With many builds and tests in
+- **Work takes longer in full mode.** You have only a few efficiency cores. With many builds and tests in
   parallel, strict test timeouts can fail even though the code is fine.
 - **Frozen means frozen.** A frozen app does nothing, so no notifications and no syncing until you
   click it. If something hangs: `agentmode off`.
@@ -118,7 +136,8 @@ second process notices and restores everything.
 
 ## Settings
 
-Change them in the menu or in `~/.config/agentmode.json`:
+Change them in the menu or in `~/.config/agentmode.json`. Light mode only uses `agents` and
+`never_touch`.
 
 ```json
 {

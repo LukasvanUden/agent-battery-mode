@@ -1,6 +1,6 @@
 {
   "name": "agent-battery-mode",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Your Mac powers down, your AI agents keep working. Extreme battery saver for coding with AI agents.",
   "license": "MIT",
   "bin": {
