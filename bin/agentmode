@@ -183,6 +183,14 @@ def power():
     return value("SystemLoad"), value("SystemPowerIn"), int(m.group(1)) if m else None
 
 
+def rusage(pid):
+    """The 64 bit fields of rusage_info_v6 (see sys/resource.h), or None."""
+    buffer = (ctypes.c_uint64 * 80)()
+    if ctypes.CDLL(None).proc_pid_rusage(pid, 6, buffer) != 0:
+        return None
+    return buffer[2:]       # they come after a 16 byte uuid
+
+
 def idle_seconds():
     m = re.search(r'"HIDIdleTime" = (\d+)', run("ioreg", "-c", "IOHIDSystem", "-d", "4", "-r"))
     return int(m.group(1)) / 1e9 if m else 0
@@ -803,11 +811,9 @@ def _work(rounds):
     begin = time.time()
     hashlib.pbkdf2_hmac("sha256", b"agentmode", b"bench", int(rounds))
     seconds = time.time() - begin
-    # rusage_info_v6: a 16 byte uuid, then 64 bit fields (see sys/resource.h)
-    buffer = (ctypes.c_uint64 * 80)()
-    if ctypes.CDLL(None).proc_pid_rusage(os.getpid(), 6, buffer) != 0:
+    field = rusage(os.getpid())
+    if field is None:
         sys.exit("Cannot read the energy counter")
-    field = buffer[2:]
     print(json.dumps([seconds, field[40] / 1e9, field[39] / max(field[30], 1)]))
 
 
@@ -832,6 +838,74 @@ def cmd_bench(rounds="6000000"):
     (t1, j1), (t2, j2) = total["normal"], total["efficiency"]
     print("\nEfficiency cores: %.1fx the time, %.0f %% less CPU energy"
           % (t2 / t1, 100 * (1 - j2 / j1)))
+
+
+# ---------- What the agents use ----------
+
+NODE = {"node", "npm", "npx", "pnpm", "yarn", "bun", "deno", "next-server", "esbuild",
+        "tsc", "vitest", "webpack"}
+
+
+def joules(pid):
+    """CPU energy a process has used since it started."""
+    field = rusage(pid)
+    return field[40] / 1e9 if field else 0
+
+
+def purpose(pid, procs):
+    """What a process does for the agents, or None if it has nothing to do with them."""
+    p = procs[pid]
+    work = is_agent_work(pid, procs)
+    if work is False:
+        return "agents"
+    if work is None and p["name"] not in WORK:
+        return None
+    if re.search(r"chrom|firefox|webkit|playwright", p["path"], re.I):
+        return "browsers"
+    if p["name"] in NODE:
+        return "node"
+    if p["name"] == "com.apple.Virtualization.VirtualMachine":
+        return "VM"
+    return p["name"]
+
+
+def measure(last):
+    """(sample, {purpose: watts}) since the last sample. Starts with last = None."""
+    procs, energy, watts = processes(), {}, {}
+    now = time.time()       # after ps, which can take long on a busy Mac
+    for pid, p in procs.items():
+        name = purpose(pid, procs)
+        if name:
+            key = (pid, p["start"])
+            energy[key] = joules(pid)
+            if last:        # a process that is new since then counts from its start
+                used = max(0, energy[key] - last[1].get(key, 0))
+                watts[name] = watts.get(name, 0) + used / (now - last[0])
+    return (now, energy), watts if last else None
+
+
+def usage_line(watts, columns=80):
+    """One line: a bar split by what uses the CPU power, the largest first."""
+    if watts is None:
+        return "  Agents' CPU  measuring..."
+    ranked = sorted(watts.items(), key=lambda x: -x[1])
+    text = "  Agents' CPU %.1f W  " % sum(watts.values())
+    for named in (3, 2, 1):         # name fewer of them if the bar would not fit
+        parts = ranked[:named] + [("other", sum(w for _, w in ranked[named:]))]
+        parts = [(name.rsplit("/", 1)[-1][:10], w) for name, w in parts if w >= 0.05]
+        legend = ["%s %.1f" % part for part in parts]
+        size = min(20, columns - len(text) - sum(len(t) + 4 for t in legend))
+        if size >= 10:
+            break
+    size = max(0, size)
+    colors, off = ("\033[36m", "\033[33m", "\033[35m", "\033[2m"), "\033[0m"
+    bar, done, before = "", 0, 0
+    for (_, w), color in zip(parts, colors):
+        before += w
+        end = round(size * before / sum(x[1] for x in parts))
+        bar += color + "█" * (end - done) + off
+        done = end
+    return text + bar + "".join("  %s■%s %s" % (c, off, t) for c, t in zip(colors, legend))
 
 
 # ---------- Menu ----------
@@ -913,14 +987,29 @@ def look():
             "used": used, "charger": charger, "percent": percent}
 
 
+def fit(picture, lines, height):
+    """Never more lines than the window has, or every new frame would scroll the old one up."""
+    if not height or len(picture) + len(lines) <= height:
+        return picture + lines
+    if len(lines) > height:
+        lines = [line for line in lines if line.strip()]
+    if len(lines) > height:         # still too much: the part around the selected row
+        at = next((i for i, line in enumerate(lines) if ">" in line[:8]), 0)
+        start = max(0, min(at - height // 2, len(lines) - height))
+        lines = lines[start:start + height]
+    return lines
+
+
 def draw(config, view, selected, message, frame=0):
     bold, dim_, off = "\033[1m", "\033[2m", "\033[0m"
     percent = view["percent"]
     color = "\033[31m" if (percent or 100) <= 10 else "\033[33m" if (percent or 100) <= 30 else "\033[32m"
-    picture = art(percent, view["mode"] == "full", *view["agents"], frame, os.get_terminal_size().columns)
-    lines = [""] + [color + line + off for line in picture]
-    lines += ["", "  %sAgent Battery Mode%s   %.1f W used, %.1f W from the charger"
-              % (bold, off, view["used"], view["charger"]), ""]
+    window = os.get_terminal_size()
+    picture = art(percent, view["mode"] == "full", *view["agents"], frame, window.columns)
+    picture = [""] + [color + line + off for line in picture]
+    lines = ["", "  %sAgent Battery Mode%s   %.1f W used, %.1f W from the charger"
+              % (bold, off, view["used"], view["charger"]),
+              usage_line(view.get("watts"), window.columns or 80), ""]
     for i, (label, value, hint) in enumerate(menu_rows(config, view)):
         if i == 4:
             lines += ["", "  %sIn full mode%s" % (dim_, off)]
@@ -931,7 +1020,9 @@ def draw(config, view, selected, message, frame=0):
     lines += ["", "  " + message, "",
               "  %sup/down: move   enter, left/right: change   q: quit%s%s"
               % (dim_, "" if view["mode"] == "off" else " (the mode stays on)", off)]
-    sys.stdout.write("\033[H" + "".join(l + "\033[K\r\n" for l in lines) + "\033[J")
+    lines = fit(picture, lines, window.lines)
+    sys.stdout.write("\033[H" + "\r\n".join("\033[K" + line for line in lines)
+                     + ("" if len(lines) == window.lines else "\r\n\033[J"))
     sys.stdout.flush()
 
 
@@ -986,20 +1077,24 @@ def cmd_menu():
         return print(__doc__.strip())
     config, view, selected, message = load_config(), look(), 0, ""
     frame, looked = 0, time.time()
+    sample, watts = measure(None)
     saved = termios.tcgetattr(0)
 
     def normal_terminal():
         termios.tcsetattr(0, termios.TCSADRAIN, saved)
-        sys.stdout.write("\033[?25h\033[?1049l")
+        sys.stdout.write("\033[?7h\033[?25h\033[?1049l")
         sys.stdout.flush()
 
     def menu_terminal():
         tty.setraw(0)
-        sys.stdout.write("\033[?1049h\033[?25l\033[2J")
+        sys.stdout.write("\033[?1049h\033[?25l\033[?7l\033[2J")     # 7l: cut long lines
 
     menu_terminal()
     try:
         while True:
+            if time.time() - sample[0] > (3 if watts else 1):
+                sample, watts = measure(sample)
+            view["watts"] = watts
             draw(config, view, selected, message, frame)
             frame += 1
             key = read_key(0.6)
