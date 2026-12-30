@@ -52,8 +52,11 @@ yet.
 ## Install
 
 ```bash
-npm install -g github:LukasvanUden/agent-battery-mode
+npm install -g agent-battery-mode
 ```
+
+With nvm, npm installs into the Node version that is active right now. To have `agentmode` in all of
+them, add `--prefix ~/.local` and make sure `~/.local/bin` is in your `PATH`.
 
 Needs a Mac with Apple silicon and Apple's Command Line Tools (`xcode-select --install`).
 No admin rights (only the lid switch asks for your password), nothing running while the mode is
