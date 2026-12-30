@@ -178,9 +178,15 @@ def power():
 
     def value(name):
         m = re.search(r'"%s"\s*=\s*(\d+)' % name, text)
-        return int(m.group(1)) / 1000 if m else 0
+        number = int(m.group(1)) if m else 0
+        return (number - 2**64 if number >= 2**63 else number) / 1000   # ioreg prints no minus
+    # The battery's share is kept in 16 bits of milliwatts, so it wraps around above 32.8 W
+    # and takes the load with it. Current times voltage tells how often that happened.
+    wrap = 65.536
+    battery = value("InstantAmperage") * value("Voltage")       # negative while discharging
+    load = value("SystemLoad") - wrap * round((battery - value("BatteryPower")) / wrap)
     m = re.search(r"(\d+)%", run("pmset", "-g", "batt"))
-    return value("SystemLoad"), value("SystemPowerIn"), int(m.group(1)) if m else None
+    return max(0, load), value("SystemPowerIn"), int(m.group(1)) if m else None
 
 
 def rusage(pid):

@@ -109,6 +109,23 @@ def test_rules():
     check("brightness is back after a power cut", light[-1] == 0.8)
 
 
+def test_power():
+    def watts(load, charger, battery, amperage):
+        values = {"SystemLoad": load, "SystemPowerIn": charger, "BatteryPower": battery,
+                  "InstantAmperage": amperage, "Voltage": 12106}
+        text = "\n".join('"%s" = %d' % (k, v % 2**64) for k, v in values.items())
+        real, am.run = am.run, lambda *command: text if command[0] == "ioreg" else "InternalBattery 80%;"
+        result = am.power()
+        am.run = real
+        return result
+    check("power: on battery", watts(16500, 0, -16500, -1363) == (16.5, 0, 80))
+    check("power: on the charger, battery full", watts(30000, 30000, 0, 0) == (30, 30, 80))
+    check("power: charging", watts(31700, 52600, 20900, 1726) == (31.7, 52.6, 80))
+    # Real values from a MacBook Pro that drew more than 32.8 W from its battery.
+    check("power: more than 16 bits can hold", [round(watts(-b, 0, b, a)[0], 1) for b, a in (
+          (18851, -3956), (2800, -4502), (23300, -3577))] == [46.7, 62.7, 42.2])
+
+
 def test_plan():
     old = "Thu Jan  1 00:00:00 2026"
     procs = {pid: {"ppid": ppid, "pri": 31, "start": old, "path": path,
@@ -373,7 +390,7 @@ def test_menu():
     check("menu: no caffeinate left", out.strip() in ("", "Z"))
 
 
-tests = {"rules": test_rules, "plan": test_plan, "art": test_art, "mode": test_mode, "menu": test_menu,
+tests = {"rules": test_rules, "power": test_power, "plan": test_plan, "art": test_art, "mode": test_mode, "menu": test_menu,
          "window": test_window, "usage": test_usage}
 for name in sys.argv[1:] or tests:
     tests[name]()
