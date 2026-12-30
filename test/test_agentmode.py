@@ -253,36 +253,43 @@ def test_mode():
 
 
 def test_usage():
-    procs = {pid: {"ppid": ppid, "name": path.rsplit("/", 1)[-1], "path": path, "args": args,
-                   "start": "x"} for pid, ppid, path, args in (
-        (10, 1, "testagent", ""), (11, 10, "npm", "npm exec some-mcp"), (12, 10, "zsh", "zsh -c x"),
-        (13, 12, "node", ""), (14, 12, "/x/chrome-headless-shell", ""), (15, 12, "ruby", ""),
-        (20, 1, "/x/com.apple.Virtualization.VirtualMachine", ""), (30, 1, "Notes", ""))}
-    check("usage: sorts processes by what they do", [am.purpose(p, procs) for p in procs] ==
-          ["agents", "agents", "zsh", "node", "browsers", "ruby", "VM", None])
-    real = am.processes, am.joules
-    used = {pid: 100.0 for pid in procs}
-    am.processes, am.joules = lambda: procs, used.get
-    sample, watts = am.measure(None)
-    check("usage: nothing to show before the second look", watts is None)
-    used.update({13: 120.0, 14: 130.0, 16: 10.0, 30: 900.0})
-    procs[16] = dict(procs[13], start="y")      # started since the last look
-    watts = am.measure((sample[0] - 10, sample[1]))[1]
-    check("usage: watts since the last look, new processes included",
-          abs(watts["node"] - 3) < 0.05 and abs(watts["browsers"] - 3) < 0.05 and "Notes" not in watts)
-    am.processes, am.joules = real
+    procs = {pid: {"ppid": ppid, "name": name, "path": name, "args": args, "start": "x"}
+             for pid, ppid, name, args in (
+                 (10, 1, "testagent", ""), (11, 10, "npm", "npm exec some-mcp"),
+                 (12, 10, "zsh", "zsh -c x"), (13, 12, "ruby", ""), (30, 1, "Notes", ""))}
+    real = am.processes, am.counters
+    used = {pid: (100.0, 100.0, 2**30) for pid in procs}
+    am.processes, am.counters = lambda: procs, used.get
+    sample, usage = am.measure(None)
+    check("usage: nothing to show before the second look", usage is None)
+    cores = os.cpu_count()
+    used[13] = (100.0 + 4 * cores, 120.0, 2 * 2**30)
+    used[30] = (900.0, 900.0, 9 * 2**30)                    # not an agent's
+    procs[14], used[14] = dict(procs[13], start="y"), (cores, 10.0, 2**30)     # new
+    usage = am.measure((sample[0] - 10, sample[1]))[1]
+    check("usage: counts agents and their work since the last look",
+          abs(usage["cpu"] - 0.5) < 0.01 and abs(usage["watts"] - 3) < 0.05
+          and usage["ram"] == 6 * 2**30)
+    am.processes, am.counters = real
 
     def plain(line):
         return re.sub(r"\033\[\d+m", "", line)
-    many = {"browsers": 15.2, "node": 10.1, "a-very-long-name": 7.7, "agents": 3.0, "VM": 1}
-    check("usage: one line that fits", all(len(plain(am.usage_line(w, c))) <= c
-          for w in (None, {}, {"node": 0.0}, {"VM": 3}, many) for c in (76, 80, 120)))
-    check("usage: shows the total and the rest", "37.0 W" in am.usage_line(many)
-          and "other 4.0" in plain(am.usage_line(many, 120)))
-    check("usage: always has a bar", all(am.usage_line(many, c).count("█") >= 10 for c in (76, 80, 120)))
-    before = am.joules(os.getpid())
-    sum(i * i for i in range(3000000))
-    check("usage: the energy counter of macOS counts", am.joules(os.getpid()) > before)
+    much = {"cpu": 1, "watts": 123.4, "ram": 99 * 2**30}
+    check("usage: one line that fits", all(len(plain(am.usage_line(u, w, c))) <= c
+          for u in (None, much, dict(much, cpu=0, watts=0, ram=0)) for w in (0, 30) for c in (60, 80, 120)))
+    check("usage: bars match the values", re.split(" {2,}", plain(am.usage_line(
+          {"cpu": 0.5, "watts": 10, "ram": 0}, 20, 120)))[2:] ==
+          ["CPU █████░░░░░ 50%", "RAM ░░░░░░░░░░ 0.0 GB", "Power █████░░░░░ 10.0 W"])
+
+    start, clock = am.counters(os.getpid()), os.times()
+    block = bytearray(b"x") * (200 * 2**20)
+    while os.times().user - clock.user < 0.5:
+        pass
+    end, now = am.counters(os.getpid()), os.times()
+    seconds = now.user + now.system - clock.user - clock.system
+    check("usage: CPU time, energy and memory from macOS are right",
+          abs(end[0] - start[0] - seconds) < 0.1 and end[1] > start[1]
+          and 0.9 < (end[2] - start[2]) / len(block) < 1.3)
 
 
 def test_window():
@@ -294,16 +301,16 @@ def test_window():
             fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", height, 70, 0, 0))
             os.execv("/usr/bin/python3", ["/usr/bin/python3", TOOL])
         screen, end = "", time.time() + 15
-        while screen.count("\033[H") < 3 and time.time() < end:
+        while (screen.count("\033[H") < 3 or height == 50 and " GB" not in screen) and time.time() < end:
             if select.select([fd], [], [], 0.2)[0]:
                 screen += os.read(fd, 65536).decode(errors="replace")
         os.write(fd, b"q")
         wait(lambda: select.select([fd], [], [], 0)[0] and not os.read(fd, 65536)
              or os.waitpid(pid, os.WNOHANG)[0] == pid)
         if height == 50:
-            check("menu shows what the agents use", "Agents' CPU" in screen)
+            check("menu shows what the agents use", "Agents use" in screen and " GB" in screen)
         frames = screen.split("\033[H")[1:-1]
-        check("menu fits %d lines" % height, len(frames) == 2 and all(
+        check("menu fits %d lines" % height, len(frames) >= 2 and all(
             f.count("\n") < height and "> Agent Battery Mode" in f for f in frames))
     for selected in range(8):
         lines = ["", "head"] + [("  > " if i == selected else "    ") + "row" for i in range(8)]

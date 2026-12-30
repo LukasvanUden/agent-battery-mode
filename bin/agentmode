@@ -842,70 +842,52 @@ def cmd_bench(rounds="6000000"):
 
 # ---------- What the agents use ----------
 
-NODE = {"node", "npm", "npx", "pnpm", "yarn", "bun", "deno", "next-server", "esbuild",
-        "tsc", "vitest", "webpack"}
-
-
-def joules(pid):
-    """CPU energy a process has used since it started."""
+def counters(pid):
+    """(seconds of CPU time, joules of CPU energy, bytes of memory) of a process so far."""
     field = rusage(pid)
-    return field[40] / 1e9 if field else 0
-
-
-def purpose(pid, procs):
-    """What a process does for the agents, or None if it has nothing to do with them."""
-    p = procs[pid]
-    work = is_agent_work(pid, procs)
-    if work is False:
-        return "agents"
-    if work is None and p["name"] not in WORK:
-        return None
-    if re.search(r"chrom|firefox|webkit|playwright", p["path"], re.I):
-        return "browsers"
-    if p["name"] in NODE:
-        return "node"
-    if p["name"] == "com.apple.Virtualization.VirtualMachine":
-        return "VM"
-    return p["name"]
+    if field is None:
+        return 0, 0, 0
+    base = (ctypes.c_uint32 * 2)()
+    ctypes.CDLL(None).mach_timebase_info(base)
+    return (field[0] + field[1]) * base[0] / base[1] / 1e9, field[40] / 1e9, field[7]
 
 
 def measure(last):
-    """(sample, {purpose: watts}) since the last sample. Starts with last = None."""
-    procs, energy, watts = processes(), {}, {}
+    """(sample, {cpu, watts, ram}) of the agents and all their work since the last sample."""
+    procs, now_used = processes(), {}
     now = time.time()       # after ps, which can take long on a busy Mac
+    cpu = joules = ram = 0
     for pid, p in procs.items():
-        name = purpose(pid, procs)
-        if name:
-            key = (pid, p["start"])
-            energy[key] = joules(pid)
-            if last:        # a process that is new since then counts from its start
-                used = max(0, energy[key] - last[1].get(key, 0))
-                watts[name] = watts.get(name, 0) + used / (now - last[0])
-    return (now, energy), watts if last else None
+        if is_agent_work(pid, procs) is None and p["name"] not in WORK:
+            continue
+        used = now_used[pid, p["start"]] = counters(pid)
+        ram += used[2]
+        if last:            # a process that is new since then counts from its start
+            before = last[1].get((pid, p["start"]), (0, 0, 0))
+            cpu += max(0, used[0] - before[0])
+            joules += max(0, used[1] - before[1])
+    if not last:
+        return (now, now_used), None
+    seconds = now - last[0]
+    return (now, now_used), {"cpu": min(1, cpu / seconds / os.cpu_count()),
+                             "watts": joules / seconds, "ram": ram}
 
 
-def usage_line(watts, columns=80):
-    """One line: a bar split by what uses the CPU power, the largest first."""
-    if watts is None:
-        return "  Agents' CPU  measuring..."
-    ranked = sorted(watts.items(), key=lambda x: -x[1])
-    text = "  Agents' CPU %.1f W  " % sum(watts.values())
-    for named in (3, 2, 1):         # name fewer of them if the bar would not fit
-        parts = ranked[:named] + [("other", sum(w for _, w in ranked[named:]))]
-        parts = [(name.rsplit("/", 1)[-1][:10], w) for name, w in parts if w >= 0.05]
-        legend = ["%s %.1f" % part for part in parts]
-        size = min(20, columns - len(text) - sum(len(t) + 4 for t in legend))
-        if size >= 10:
-            break
-    size = max(0, size)
-    colors, off = ("\033[36m", "\033[33m", "\033[35m", "\033[2m"), "\033[0m"
-    bar, done, before = "", 0, 0
-    for (_, w), color in zip(parts, colors):
-        before += w
-        end = round(size * before / sum(x[1] for x in parts))
-        bar += color + "█" * (end - done) + off
-        done = end
-    return text + bar + "".join("  %s■%s %s" % (c, off, t) for c, t in zip(colors, legend))
+def usage_line(usage, mac_watts, columns=80):
+    """One line with three bars that stay in place: the agents' share of all cores, memory and power."""
+    if usage is None:
+        return "  Agents use   measuring..."
+    memory = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    parts = (("CPU", usage["cpu"], ("%d%%" % round(100 * usage["cpu"])).ljust(4), "\033[36m"),
+             ("RAM", usage["ram"] / memory, ("%.1f GB" % (usage["ram"] / 2**30)).ljust(7), "\033[35m"),
+             ("Power", usage["watts"] / max(mac_watts, 0.1), "%.1f W" % usage["watts"], "\033[33m"))
+    text = sum(len(name) + len(value) + 2 for name, _, value, _ in parts)
+    size = max(0, min(10, (columns - 13 - 9 - text) // 3))
+    line = "  Agents use "
+    for name, share, value, color in parts:
+        full = max(0, min(size, round(size * share)))
+        line += "  %s %s%s\033[0m %s" % (name, color, "█" * full + "░" * (size - full), value)
+    return line
 
 
 # ---------- Menu ----------
@@ -1009,7 +991,7 @@ def draw(config, view, selected, message, frame=0):
     picture = [""] + [color + line + off for line in picture]
     lines = ["", "  %sAgent Battery Mode%s   %.1f W used, %.1f W from the charger"
               % (bold, off, view["used"], view["charger"]),
-              usage_line(view.get("watts"), window.columns or 80), ""]
+              usage_line(view.get("usage"), view["used"], window.columns or 80), ""]
     for i, (label, value, hint) in enumerate(menu_rows(config, view)):
         if i == 4:
             lines += ["", "  %sIn full mode%s" % (dim_, off)]
@@ -1077,7 +1059,7 @@ def cmd_menu():
         return print(__doc__.strip())
     config, view, selected, message = load_config(), look(), 0, ""
     frame, looked = 0, time.time()
-    sample, watts = measure(None)
+    sample, usage = measure(None)
     saved = termios.tcgetattr(0)
 
     def normal_terminal():
@@ -1092,9 +1074,9 @@ def cmd_menu():
     menu_terminal()
     try:
         while True:
-            if time.time() - sample[0] > (3 if watts else 1):
-                sample, watts = measure(sample)
-            view["watts"] = watts
+            if time.time() - sample[0] > (3 if usage else 1):
+                sample, usage = measure(sample)
+            view["usage"] = usage
             draw(config, view, selected, message, frame)
             frame += 1
             key = read_key(0.6)

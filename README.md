@@ -12,7 +12,7 @@
                     7 agents open, 3 running commands
 
   Agent Battery Mode   10.8 W used, 0.0 W from the charger
-  Agents' CPU 6.3 W  ██████████████  ■ browsers 2.7  ■ node 2.1  ■ other 1.5
+  Agents use   CPU █░░░░░░░░░ 12%   RAM ████░░░░░░ 6.7 GB   Power █░░░░░░░░░ 1.5 W
 
   > Agent Battery Mode       on               off restores everything
     Mode                     full             slow down and freeze the rest
@@ -30,9 +30,9 @@ That is the menu, and it shows real data: your charge, and one robot per open ag
 are awake are running a command right now. The others are thinking or waiting for you, which looks
 the same from outside.
 
-The line below shows how much CPU power your agents and everything they started use right now, and
-what for. It comes from the energy counter macOS keeps for every process. Display, graphics and
-memory are not in it, so it is less than what the whole Mac uses.
+The line below shows what your agents and everything they started use right now: their share of all
+CPU cores, of the memory and of the power your Mac draws. macOS counts all three per process. Power
+is CPU power only, display and graphics are not in it.
 
 Coding with AI agents drains a MacBook fast. Most of that is not the agent itself, it is what
 the agent starts: tests, builds, dev servers, headless browsers, a Docker VM. macOS runs all of
